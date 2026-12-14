@@ -1,0 +1,27 @@
+services:
+  qoder-wb-hub:
+    # 本地构建使用 build: . ；推送到个人 GitHub 触发 Actions 后可替换为：
+    # image: ghcr.io/<你的GitHub用户名>/qoder-wb-hub:latest
+    build: .
+    container_name: qoder-wb-hub
+    restart: unless-stopped
+    ports:
+      - "8790:8790"
+    environment:
+      TZ: "Asia/Shanghai"
+      HOST: "0.0.0.0"
+      PORT: "8790"
+      WB_ENABLED: "1"
+    volumes:
+      - hub_qoder_accounts:/app/accounts
+      - hub_qoder_usage:/app/usage
+      - hub_qoder_logs:/app/logs
+      - hub_wb_auths:/app/wb_auths
+      - hub_wb_data:/app/wb_data
+
+volumes:
+  hub_qoder_accounts:
+  hub_qoder_usage:
+  hub_qoder_logs:
+  hub_wb_auths:
+  hub_wb_data:

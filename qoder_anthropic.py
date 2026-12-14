@@ -1,0 +1,816 @@
+# -*- coding: utf-8 -*-
+"""Anthropic Messages 协议 <-> Chat Completions 转换层（task-78）。
+
+自包含：**零依赖、纯标准库**，不 import qoder_proxy / qoder_accounts（接线由调用方完成）。
+设计依据：.team/72-ANTHROPIC-BRIDGE-DESIGN.md（三条原则见其 §0）。
+
+边界（照设计文档 §0/§2）：
+  1) 本模块**只做协议翻译、不做形态决策**：输出永远是标准 chat 形状
+     （role:assistant + tool_calls / role:tool + tool_call_id）；「结构化直传 vs
+     文本信封」由调用方的 structured_tool_history_enabled(...) 单点决定。
+  2) **吞掉/回读守卫不在此重写**：stream_anthropic_events 的输入契约是
+     「已被 recover_leaked_tool_calls 清洗过的 chat chunk」——本模块不做清洗。
+  3) **不生成** Anthropic 的 thinking signature（见 §signature 说明）。
+
+接线时最容易踩的三点（设计文档 §8 的 Top3）：
+  · x-api-key 头（Anthropic 客户端不用 Authorization: Bearer）；
+  · 不要在桥接层重复做形态决策；
+  · input_json_delta 是**增量字符串**，逐片拼接、不要每片 json.loads。
+"""
+import json
+import os
+import time
+import uuid
+
+
+_host_log = None
+
+
+def log(*args, **kwargs):
+    """日志转发：宿主在 import 后调用 _bind_log(log) 注入（保持本模块零依赖、
+    只 import 标准库）；未注入时静默丢弃——日志绝不能影响协议输出。"""
+    fn = _host_log
+    if fn is None:
+        return None
+    try:
+        return fn(*args, **kwargs)
+    except Exception:
+        return None
+
+
+def _bind_log(fn):
+    global _host_log
+    _host_log = fn
+
+# ---------------------------------------------------------------------------
+# 常量与开关
+# ---------------------------------------------------------------------------
+# 思考档位排序（与 qoder_proxy.EFFORT_RANK 同表；**接线轮应统一为单一来源**：
+# 建议让 qoder_proxy 从本模块 import，依赖方向保持 proxy -> anthropic）。
+EFFORT_RANK = {"none": 0, "minimal": 1, "low": 2, "medium": 3, "high": 4,
+               "xhigh": 5, "max": 6}
+_EFFORT_ORDER = tuple(sorted(EFFORT_RANK, key=lambda k: EFFORT_RANK[k]))
+# budget_tokens 断点 -> 档位（设计文档 §4.2）
+# issue #62：原来最高只到 high，budget 传多大都够不到 max。补一档：
+# <=1024 minimal / <=4096 low / <=16384 medium / <=32768 high / 更大 max。
+BUDGET_STEPS = ((1024, "minimal"), (4096, "low"), (16384, "medium"),
+                (32768, "high"), (None, "max"))
+_STOP_REASON = {"stop": "end_turn", "length": "max_tokens",
+                "tool_calls": "tool_use", "function_call": "tool_use"}
+
+
+def _new_id(prefix):
+    return prefix + uuid.uuid4().hex[:24]
+
+
+def thinking_mode(override=None):
+    """QD_ANTHROPIC_THINKING：off（默认，不发 thinking block）/ empty（发空签名）。
+
+    设计文档 §5 及 issue #146：我们生成不了 Anthropic 要求的 signature，默认降级为「不暴露思考」。
+    可按请求 key_entry / 面板全局设置覆盖。
+    伪造签名（raw）**不提供**。
+    """
+    if override:
+        cand = str(override).strip().lower()
+        if cand in ("empty", "off"):
+            return cand
+    raw = (os.environ.get("QD_ANTHROPIC_THINKING") or "").strip().lower()
+    return raw if raw in ("empty",) else "off"
+
+
+def _thinking_intent(payload):
+    """Return (request wants output, requested effort before catalog clamping)."""
+    payload = payload if isinstance(payload, dict) else {}
+    th = payload.get("thinking")
+    th = th if isinstance(th, dict) else {}
+    oc = payload.get("output_config")
+    oc = oc if isinstance(oc, dict) else {}
+    kind = th.get("type")
+    kind = kind.strip().lower() if isinstance(kind, str) else ""
+    if kind == "disabled":
+        return False, "none"
+    # Claude Code uses adaptive + output_config.effort for third-party models.
+    for value in (th.get("effort"), th.get("level"), oc.get("effort")):
+        if isinstance(value, str):
+            effort = value.strip().lower()
+            if effort in EFFORT_RANK:
+                return effort != "none", effort
+    budget = th.get("budget_tokens")
+    if type(budget) is int and budget > 0:
+        for limit, effort in BUDGET_STEPS:
+            if limit is None or budget <= limit:
+                return True, effort
+    return kind in ("enabled", "adaptive"), None
+
+
+def wants_thinking(payload):
+    """Whether the request asks to expose unsigned compatibility blocks."""
+    return _thinking_intent(payload)[0]
+
+# ---------------------------------------------------------------------------
+# 工具函数
+# ---------------------------------------------------------------------------
+def _parse_tool_arguments(args):
+    """解析参数 JSON，额外解开一层对象/数组编码；语法错误交给调用方处理。"""
+    inp = json.loads(args)
+    if isinstance(inp, str):
+        try:
+            decoded = json.loads(inp)
+        except (TypeError, ValueError):
+            pass
+        else:
+            if isinstance(decoded, (dict, list)):
+                inp = decoded
+    return inp
+
+
+def _text_of_blocks(blocks):
+    """Anthropic content blocks -> 纯文本（text 块拼接；其余块忽略）。"""
+    if isinstance(blocks, str):
+        return blocks
+    if not isinstance(blocks, list):
+        return ""
+    parts = []
+    for b in blocks:
+        if isinstance(b, str):
+            parts.append(b)
+        elif isinstance(b, dict) and (b.get("type") in (None, "text")) \
+                and isinstance(b.get("text"), str):
+            parts.append(b["text"])
+    return "\n".join(p for p in parts if p)
+
+
+def _image_to_data_uri(block):
+    """Anthropic image block -> chat 能吃的 URL（data URI 或原 URL）。"""
+    src = block.get("source")
+    if not isinstance(src, dict):
+        return ""
+    if src.get("type") == "base64":
+        mt = str(src.get("media_type") or "image/png")
+        data = str(src.get("data") or "")
+        return ("data:%s;base64,%s" % (mt, data)) if data else ""
+    if src.get("type") == "url":
+        return str(src.get("url") or "")
+    return ""
+
+
+def _tool_result_text(block):
+    """Anthropic tool_result -> 文本（图片等非文本块降级为占位）。"""
+    c = block.get("content")
+    if isinstance(c, str):
+        return c
+    if not isinstance(c, list):
+        return "" if c is None else str(c)
+    parts = []
+    for b in c:
+        if isinstance(b, str):
+            parts.append(b)
+        elif isinstance(b, dict) and b.get("type") in (None, "text"):
+            parts.append(str(b.get("text") or ""))
+        elif isinstance(b, dict):
+            parts.append("[%s omitted]" % (b.get("type") or "block"))
+    return "\n".join(p for p in parts if p)
+
+
+def _tool_choice_to_chat(tc):
+    """Anthropic tool_choice 四形态 -> chat 形态（auto/any/tool/none）。"""
+    if isinstance(tc, str):
+        return {"auto": "auto", "any": "required", "none": "none"}.get(tc, "auto")
+    if isinstance(tc, dict):
+        t = tc.get("type")
+        if t == "any":
+            return "required"
+        if t == "none":
+            return "none"
+        if t == "tool" and tc.get("name"):
+            return {"type": "function",
+                    "function": {"name": str(tc.get("name"))}}
+        if t == "auto":
+            return "auto"
+    return "auto"
+
+
+def msg_system_mode():
+    """messages 内 system 的处理方式（issue #55）。
+
+    inline（默认）：把它就地降级成一条 user 消息 —— 信息不丢，但**不污染**最前面的
+                    system 前缀，缓存前缀因此逐轮稳定。
+    merge         ：旧行为（合并进最前面的 system）。会用「每轮都变的动态内容」
+                    污染缓存前缀，长会话命中率可从 92% 掉到 15%，仅兼容保留。
+    drop          ：直接丢弃（不推荐，会丢信息）。
+    环境变量 QD_ANTHROPIC_MSG_SYSTEM 控制。
+    """
+    raw = str(os.environ.get("QD_ANTHROPIC_MSG_SYSTEM") or "").strip().lower()
+    if raw in ("merge", "top", "legacy"):
+        return "merge"
+    if raw in ("drop", "off", "none"):
+        return "drop"
+    return "inline"
+
+
+def count_msg_system(payload):
+    """messages 里有几条 system（指纹用；issue #55）。"""
+    n = 0
+    for m in (payload or {}).get("messages") or []:
+        if isinstance(m, dict) and m.get("role") == "system":
+            n += 1
+    return n
+
+
+def system_prompt_of(payload):
+    """system 三形态合并（顶层字符串 / 顶层数组 / messages 内 system）。
+
+    这是 wb v1.6.17 的 400 根因，也是本仓 flatten_messages「只取第一条 system、
+    其余静默丢弃」的坑点（设计文档 §3.1 + §8 易错点 1）：三条来源必须**全部**合并且
+    放在最前，顺序 = 顶层 system 在前、messages 内 system 按出现顺序追加。
+    """
+    parts = []
+    sysv = payload.get("system")
+    if isinstance(sysv, str):
+        if sysv.strip():
+            parts.append(sysv)
+    elif isinstance(sysv, list):
+        t = _text_of_blocks(sysv)
+        if t.strip():
+            parts.append(t)
+    if msg_system_mode() == "merge":
+        # 旧行为（仅 QD_ANTHROPIC_MSG_SYSTEM=merge）：合并进最前面的 system。
+        # 注意它的副作用：messages 内 system 往往是**每轮都变**的动态内容
+        # （时间、工具清单、skills、context 用量），合并后缓存前缀逐轮不同，
+        # 上游前缀缓存从第 0 字节就匹配失败（issue #55 实测 92% -> 14.7%）。
+        for m in payload.get("messages") or []:
+            if isinstance(m, dict) and m.get("role") == "system":
+                t = _text_of_blocks(m.get("content"))
+                if t.strip():
+                    parts.append(t)
+    return "\n\n".join(parts)
+
+
+def _tools_to_chat(tools):
+    """Anthropic tools（name/description/input_schema）-> chat function 工具。
+
+    幂等：已是 chat 形态（含 function 子对象）的原样保留。
+    """
+    out = []
+    for t in tools or []:
+        if not isinstance(t, dict):
+            continue
+        if isinstance(t.get("function"), dict):
+            out.append(t)
+            continue
+        name = str(t.get("name") or "").strip()
+        if not name:
+            continue
+        schema = t.get("input_schema")
+        if not isinstance(schema, dict):
+            schema = {"type": "object", "properties": {}}
+        out.append({"type": "function", "function": {
+            "name": name,
+            "description": str(t.get("description") or ""),
+            "parameters": schema}})
+    return out
+
+
+def effort_from_anthropic(payload, catalog_meta=None, supported=None):
+    """Map validated Anthropic thinking intent to the model's supported effort.
+
+    Explicit off is the upstream sentinel, not a level to be clamped. An
+    absent effort or a positive effort with no catalog levels is omitted.
+    """
+    _, target = _thinking_intent(payload)
+    if target is None or target == "none":
+        return target
+    # 注意用 `is not None`：调用方**明确传空表**（= 该模型没有可用档位）时，
+    # 不应该被 fallback 覆盖掉（falsy 判断会把 [] 当成"没传"）。
+    allowed = supported if supported is not None else _efforts_from_meta(catalog_meta)
+    if not allowed:
+        return None                     # 无档位表 -> 不下发
+    allowed = [str(x).strip().lower() for x in allowed
+               if str(x).strip().lower() in EFFORT_RANK
+               and str(x).strip().lower() != "none"]
+    if not allowed:
+        return None
+    if target in allowed:
+        return target
+    # issue #126：clamp 必须**双向就近**（同距时偏向模型默认档），与
+    # qoder_proxy.normalize_reasoning_effort 同一策略。旧实现只向下取，
+    # dfmodel（low/high/max）上的 medium/high 会被压成 low —— 静默降档。
+    _def = _default_effort_from(catalog_meta, allowed)
+    want = EFFORT_RANK[target]
+    ref = EFFORT_RANK.get(_def, want)
+
+    def _key(cand):
+        return (abs(EFFORT_RANK[cand] - want), abs(EFFORT_RANK[cand] - ref))
+
+    return sorted(allowed, key=_key)[0]
+
+
+def _default_effort_from(catalog_meta, allowed):
+    """该模型的默认档（thinking_config.is_default），否则取允许表中间档。
+
+    与 qoder_proxy.default_effort 同一策略；本模块只 import 标准库，无法反向
+    引用 proxy，所以这里保留一份最小实现（两处口径由测试交叉校验，issue #126）。
+    """
+    tc = (catalog_meta or {}).get("thinking_config")
+    tc = tc if isinstance(tc, dict) else {}
+    en = tc.get("enabled") if isinstance(tc.get("enabled"), dict) else {}
+    efforts = en.get("efforts") if isinstance(en.get("efforts"), dict) else {}
+    for name, cfg in efforts.items():
+        if isinstance(cfg, dict) and cfg.get("is_default"):
+            cand = str(name).strip().lower()
+            if cand in EFFORT_RANK:
+                return cand
+    if not allowed:
+        return ""
+    return allowed[len(allowed) // 2]
+
+def _efforts_from_meta(meta):
+    """从 catalog 元数据读档位（fallback；接线时应显式传 supported 以避免双实现）。
+
+    ⚠️ 实测修正：本仓目录里的形状是 **dict**（"efforts": {"low": {...}, "high": {...}}），
+    早期实现只认 list，导致这条 fallback 恒返回空（形同虚设）。两种形状都接受。
+    """
+    if not isinstance(meta, dict):
+        return []
+    tc = meta.get("thinking_config")
+    if not isinstance(tc, dict):
+        return []
+    en = tc.get("enabled") if isinstance(tc.get("enabled"), dict) else {}
+    for src in (en.get("efforts"), tc.get("efforts")):
+        if isinstance(src, dict):
+            return list(src)
+        if isinstance(src, list):
+            return src
+    return []
+
+# ---------------------------------------------------------------------------
+# 入站：Anthropic -> Chat（设计文档 §3.1 的 14 行字段表）
+# ---------------------------------------------------------------------------
+def messages_to_chat(payload, catalog_meta=None, supported=None):
+    """Anthropic /v1/messages 请求体 -> 标准 Chat Completions 请求体。"""
+    payload = payload if isinstance(payload, dict) else {}
+    messages = []
+    for m in payload.get("messages") or []:
+        if not isinstance(m, dict):
+            continue
+        role = str(m.get("role") or "user")
+        if role == "system":
+            _mode = msg_system_mode()
+            if _mode == "merge":
+                continue                # 旧行为：已由 system_prompt_of 上提合并
+            if _mode == "drop":
+                continue                # 显式丢弃
+            # inline（默认，issue #55）：**就地**降级成 user，位置不变。
+            # 这样动态内容既没丢，也不会被抬到最前面把缓存前缀换成每轮不同的字节。
+            _txt = _text_of_blocks(m.get("content"))
+            if _txt.strip():
+                messages.append({"role": "user", "content": _txt})
+            continue
+        content = m.get("content")
+        if isinstance(content, str):
+            blocks = [{"type": "text", "text": content}]
+        elif isinstance(content, list):
+            blocks = content
+        elif isinstance(content, dict):
+            # 单块形态（image/tool_use 单 dict 不套列表）：当单元素列表处理；
+            # 旧写法把它压成 {"type":"text","text":""}，图像块被静默吞掉。
+            blocks = [content]
+        else:
+            blocks = []
+        texts, images, tool_calls, tool_results = [], [], [], []
+        for b in blocks:
+            if isinstance(b, str):
+                texts.append(b)
+                continue
+            if not isinstance(b, dict):
+                continue
+            bt = b.get("type")
+            if bt in (None, "text"):
+                if isinstance(b.get("text"), str):
+                    texts.append(b["text"])
+            elif bt == "image":
+                uri = _image_to_data_uri(b)
+                if uri:
+                    images.append(uri)
+            elif bt == "tool_use":
+                args = b.get("input")
+                if isinstance(args, str):
+                    # 修复旧历史里多编码一层的对象，避免继续示范字符串参数。
+                    try:
+                        decoded = _parse_tool_arguments(args)
+                    except (TypeError, ValueError):
+                        pass
+                    else:
+                        if isinstance(decoded, (dict, list)):
+                            args = decoded
+                if not isinstance(args, str):
+                    args = json.dumps(args if args is not None else {},
+                                      ensure_ascii=False)
+                tool_calls.append({"id": str(b.get("id") or ""),
+                                   "type": "function",
+                                   "function": {"name": str(b.get("name") or ""),
+                                                "arguments": args}})
+            elif bt == "tool_result":
+                tool_results.append((str(b.get("tool_use_id") or ""),
+                                     _tool_result_text(b)))
+            elif bt == "thinking":
+                continue                # 设计文档 §3.1：入站 thinking 一律丢弃
+            # 其它未知 block：忽略（不静默改变语义：它们既不进文本也不进工具）
+        # 顺序：tool_result 先落（紧跟其 tool_use 的 assistant）、再 assistant、再 user
+        for cid, txt in tool_results:
+            messages.append({"role": "tool", "tool_call_id": cid,
+                             "content": txt})
+        text = "".join(texts)
+        if tool_calls:
+            messages.append({"role": "assistant", "content": text,
+                             "tool_calls": tool_calls})
+        elif role == "assistant" and (text or images):
+            messages.append({"role": "assistant", "content": text})
+        elif images:
+            parts = ([{"type": "text", "text": text}] if text else [])
+            parts += [{"type": "image_url", "image_url": {"url": u}}
+                      for u in images]
+            messages.append({"role": role if role in ("user", "assistant")
+                             else "user", "content": parts})
+        elif text:
+            messages.append({"role": role if role in ("user", "assistant")
+                             else "user", "content": text})
+        # else：该消息只承载 tool_result（已单独成 role:tool）或空内容 ->
+        # **不追加空消息**（否则会在历史里留下 content:"" 的幽灵轮次）
+    chat = {"messages": messages}
+    sys_text = system_prompt_of(payload)
+    if sys_text:
+        chat["messages"] = [{"role": "system", "content": sys_text}] + messages
+    if payload.get("model"):
+        chat["model"] = payload["model"]
+    if payload.get("max_tokens") is not None:
+        chat["max_tokens"] = payload["max_tokens"]
+    for key in ("temperature", "top_p"):
+        if payload.get(key) is not None:
+            chat[key] = payload[key]
+    if payload.get("stop_sequences"):
+        chat["stop"] = list(payload["stop_sequences"])
+    tools = _tools_to_chat(payload.get("tools"))
+    if tools:
+        chat["tools"] = tools
+    if payload.get("tool_choice") is not None:
+        chat["tool_choice"] = _tool_choice_to_chat(payload["tool_choice"])
+    effort = effort_from_anthropic(payload, catalog_meta=catalog_meta,
+                                   supported=supported)
+    if effort:
+        chat["reasoning_effort"] = effort
+    meta = payload.get("metadata")
+    if isinstance(meta, dict) and meta.get("user_id"):
+        # 设计文档 §8 易错点 8：接线时可据此生成会话亲和键
+        chat["metadata"] = {"user_id": str(meta["user_id"])}
+    return chat
+
+
+def validate_request(payload):
+    """Anthropic 必填项校验 -> (ok, message)。max_tokens 缺失应 400（与 chat 相反）。"""
+    if not isinstance(payload, dict):
+        return False, "request body must be a JSON object"
+    if not payload.get("messages"):
+        return False, "messages is required"
+    if not isinstance(payload["messages"], list):
+        return False, "messages must be an array"
+    if payload.get("tools") is not None and not isinstance(payload["tools"], list):
+        return False, "tools must be an array"
+    if payload.get("max_tokens") is None:
+        return False, "max_tokens is required"
+    try:
+        if int(payload["max_tokens"]) <= 0:
+            return False, "max_tokens must be positive"
+    except (TypeError, ValueError):
+        return False, "max_tokens must be an integer"
+    return True, ""
+
+# ---------------------------------------------------------------------------
+# 用量与出站（设计文档 §3.2 / §4.1 / §4.3）
+# ---------------------------------------------------------------------------
+def chat_usage_to_anthropic(usage):
+    """chat usage -> Anthropic usage（§4.1）。
+
+    口径（**规范口径**）：Anthropic 的 input_tokens 不含 cache_read；
+      input_tokens + cache_read_input_tokens == prompt_tokens（守恒，判据 6）。
+    cache_creation_input_tokens 恒 0：上游没有这个概念，不编造。
+    """
+    u = usage if isinstance(usage, dict) else {}
+    details = u.get("completion_tokens_details")
+    details = details if isinstance(details, dict) else {}
+    pdet = u.get("prompt_tokens_details")
+    pdet = pdet if isinstance(pdet, dict) else {}
+    def _int(v):
+        try:
+            return int(v or 0)
+        except (TypeError, ValueError):
+            return 0
+    prompt = max(0, _int(u.get("prompt_tokens")))
+    cached = _int(u.get("cached_tokens")) or _int(
+        u.get("prompt_cache_hit_tokens")) or _int(
+        details.get("cached_tokens")) or _int(pdet.get("cached_tokens"))
+    cached = max(0, min(cached, prompt))
+    thinking_tokens = max(0, _int(details.get("reasoning_tokens")))
+    return {
+        "input_tokens": max(0, prompt - cached),
+        "cache_read_input_tokens": cached,
+        "cache_creation_input_tokens": 0,
+        "output_tokens": max(0, _int(u.get("completion_tokens"))),
+        # Both names are proxy extensions, not native Anthropic usage fields.
+        "output_tokens_details": {"thinking_tokens": thinking_tokens,
+                                  "reasoning_tokens": thinking_tokens},
+    }
+
+
+def _stop_reason(finish_reason):
+    return _STOP_REASON.get(str(finish_reason or "stop"), "end_turn")
+
+
+def chat_to_messages(chat_obj, model=None, thinking_mode_override=None):
+    """chat.completion -> Anthropic message（非流式出站，§3.2）。"""
+    chat_obj = chat_obj if isinstance(chat_obj, dict) else {}
+    choice = (chat_obj.get("choices") or [{}])[0]
+    choice = choice if isinstance(choice, dict) else {}
+    msg = choice.get("message")
+    msg = msg if isinstance(msg, dict) else {}
+    content = []
+    text = msg.get("content")
+    if isinstance(text, list):
+        text = "".join(p.get("text", "") for p in text
+                       if isinstance(p, dict))
+    # Anthropic 要求 thinking block 在正文之前（客户端按顺序渲染/回传）。
+    if thinking_mode(thinking_mode_override) == "empty" and msg.get("reasoning_content"):
+        content.append({"type": "thinking",
+                        "thinking": str(msg["reasoning_content"]),
+                        "signature": ""})
+    if isinstance(text, str) and text:
+        content.append({"type": "text", "text": text})
+    for tc in msg.get("tool_calls") or []:
+        if not isinstance(tc, dict):
+            continue
+        fn = tc.get("function")
+        fn = fn if isinstance(fn, dict) else {}
+        args = fn.get("arguments")
+        try:
+            inp = _parse_tool_arguments(args) if isinstance(args, str) and args.strip() else {}
+        except Exception:
+            inp = {}
+        if not isinstance(inp, dict):
+            inp = {"value": inp}
+        _tool_name = str(fn.get("name") or "")
+        if not _tool_name:
+            # issue #116（非流式侧）：空 name 会让下游整轮 malformed —— 宁可
+            # 不还原这一个调用，也不发坏块。
+            log("anthropic: dropped tool_use without name (id=%s) - issue #116"
+                % (tc.get("id") or "-"), level="WARN", tag="anthropic")
+            continue
+        content.append({"type": "tool_use",
+                        "id": str(tc.get("id") or _new_id("toolu_")),
+                        "name": _tool_name,
+                        "input": inp})
+    return {
+        "id": _new_id("msg_"),
+        "type": "message",
+        "role": "assistant",
+        "model": str(model or chat_obj.get("model") or ""),
+        "content": content,
+        "stop_reason": _stop_reason(choice.get("finish_reason")),
+        "stop_sequence": None,
+        "usage": chat_usage_to_anthropic(chat_obj.get("usage")),
+    }
+
+
+def stream_anthropic_events(inner_lines, model="", holder=None, thinking_mode_override=None):
+    """把**已清洗**的 chat chunk 行翻译成 Anthropic SSE 事件（§4.3）。
+
+    inner_lines 的契约：`data: {chat.chunk}` 行（bytes 或 str），**必须来自
+    iter_inner_sse -> recover_leaked_tool_calls 之后**（本模块不做吞掉/回读）。
+      · 以 ":" 开头的心跳注释行**原样透传**；
+      · `[DONE]` 丢弃（Anthropic 客户端不认）；
+      · 对象 arguments 逐片输出；其它形态缓冲到块尾，规范化成对象后再输出。
+    """
+    msg_id = _new_id("msg_")
+    next_index = 0
+    thinking_index = text_index = live_tool_index = None
+    visible_started = emitted_text = emitted_thinking = False
+    dropped_tool = False
+    late_text = []
+    pending_tools = {}
+    finish = "stop"
+    mode = thinking_mode(thinking_mode_override)
+    holder = holder if isinstance(holder, dict) else {}
+
+    def ev(etype, obj):
+        body = dict(obj)
+        body["type"] = etype
+        return ("event: " + etype + "\ndata: "
+                + json.dumps(body, ensure_ascii=False) + "\n\n").encode("utf-8")
+
+    def start_block(block):
+        nonlocal next_index
+        index = next_index
+        next_index += 1
+        return index, ev("content_block_start", {"index": index, "content_block": block})
+
+    def close_thinking():
+        nonlocal thinking_index
+        if thinking_index is not None:
+            yield ev("content_block_delta", {"index": thinking_index,
+                     "delta": {"type": "signature_delta", "signature": ""}})
+            yield ev("content_block_stop", {"index": thinking_index})
+            thinking_index = None
+
+    def start_tool(slot):
+        return start_block({"type": "tool_use", "id": slot["id"] or _new_id("toolu_"),
+                            "name": slot["name"], "input": {}})
+
+    def tool_deltas(index, slot, final=False):
+        if not final and not slot["args_object"]:
+            return
+        parts, slot["args"] = slot["args"], []
+        if parts and final and not slot["args_object"]:
+            try:
+                args = _parse_tool_arguments("".join(parts))
+            except (TypeError, ValueError):
+                pass  # Do not invent arguments for invalid or truncated JSON.
+            else:
+                if not isinstance(args, dict):
+                    args = {"value": args}
+                parts = [json.dumps(args, ensure_ascii=False)]
+        for piece in parts:
+            yield ev("content_block_delta", {"index": index,
+                     "delta": {"type": "input_json_delta", "partial_json": piece}})
+
+    def text_delta(index, text):
+        return ev("content_block_delta", {"index": index,
+                  "delta": {"type": "text_delta", "text": text}})
+
+    start_usage = chat_usage_to_anthropic(holder.get("usage"))
+    yield ev("message_start", {"message": {
+        "id": msg_id, "type": "message", "role": "assistant",
+        "model": model or "", "content": [], "stop_reason": None,
+        "stop_sequence": None,
+        "usage": {"input_tokens": start_usage["input_tokens"],
+                  "cache_read_input_tokens": start_usage["cache_read_input_tokens"],
+                  "cache_creation_input_tokens": 0,
+                  "output_tokens": 0}}})
+    for raw in inner_lines:
+        line = raw.decode("utf-8", "replace") if isinstance(raw, bytes) else str(raw)
+        stripped = line.strip()
+        if not stripped:
+            continue
+        if stripped.startswith(":"):
+            yield (raw if isinstance(raw, bytes) else line.encode("utf-8"))
+            continue
+        if not stripped.startswith("data:"):
+            continue
+        body_txt = stripped[5:].strip()
+        if not body_txt or body_txt == "[DONE]":
+            continue
+        try:
+            chunk = json.loads(body_txt)
+        except Exception:
+            continue
+        if not isinstance(chunk, dict):
+            continue
+        usage = chunk.get("usage")
+        if isinstance(usage, dict) and usage:
+            holder["usage"] = usage
+        for choice in chunk.get("choices") or []:
+            if not isinstance(choice, dict):
+                continue
+            delta = choice.get("delta")
+            delta = delta if isinstance(delta, dict) else {}
+            piece = delta.get("reasoning_content")
+            # Ordinary SSE cannot insert a block before already visible output.
+            if isinstance(piece, str) and piece and mode == "empty" and not visible_started:
+                emitted_thinking = True
+                if thinking_index is None:
+                    thinking_index, frame = start_block(
+                        {"type": "thinking", "thinking": "", "signature": ""})
+                    yield frame
+                yield ev("content_block_delta", {"index": thinking_index,
+                         "delta": {"type": "thinking_delta", "thinking": piece}})
+            txt = delta.get("content")
+            if isinstance(txt, str) and txt:
+                emitted_text = True
+                if live_tool_index is not None:
+                    late_text.append(txt)
+                else:
+                    if text_index is None:
+                        visible_started = True
+                        yield from close_thinking()
+                        text_index, frame = start_block({"type": "text", "text": ""})
+                        yield frame
+                    yield text_delta(text_index, txt)
+            for tc in delta.get("tool_calls") or []:
+                if not isinstance(tc, dict):
+                    continue
+                ci = tc.get("index")
+                if not isinstance(ci, int):
+                    ci = len(pending_tools)
+                fn = tc.get("function")
+                fn = fn if isinstance(fn, dict) else {}
+                args = fn.get("arguments")
+                slot = pending_tools.setdefault(ci, {"index": None, "id": "", "name": "",
+                                                     "args": [], "args_object": None})
+                if not slot["name"]:
+                    slot["name"] = str(fn.get("name") or "")
+                if not slot["id"]:
+                    slot["id"] = str(tc.get("id") or "")
+                if isinstance(args, str) and args:
+                    slot["args"].append(args)
+                    # 只看首个非空白字符：正常对象继续即时透传，其余形态在
+                    # 输出任何参数前缓冲，避免客户端把字符串 input 写进历史。
+                    if slot["args_object"] is None and args.lstrip():
+                        slot["args_object"] = args.lstrip().startswith("{")
+                # Keep the first named tool live. Parallel tool fragments wait
+                # until it closes; Anthropic blocks must not overlap.
+                if slot["name"] and live_tool_index is None:
+                    visible_started = True
+                    yield from close_thinking()
+                    if text_index is not None:
+                        yield ev("content_block_stop", {"index": text_index})
+                        text_index = None
+                    live_tool_index, frame = start_tool(slot)
+                    slot["index"] = live_tool_index
+                    yield frame
+                if slot["index"] is not None:
+                    yield from tool_deltas(slot["index"], slot)
+            if choice.get("finish_reason"):
+                finish = choice["finish_reason"]
+    yield from close_thinking()
+    if text_index is not None:
+        yield ev("content_block_stop", {"index": text_index})
+    # Close the live tool before opening any queued blocks.
+    for slot in pending_tools.values():
+        if slot["index"] is not None:
+            yield from tool_deltas(slot["index"], slot, final=True)
+            yield ev("content_block_stop", {"index": slot["index"]})
+            break
+    for ci, slot in pending_tools.items():
+        if slot["index"] is not None:
+            continue
+        if not slot["name"]:
+            dropped_tool = True
+            log("anthropic stream: dropped tool_use block without name "
+                "(index=%s, id=%s, args_chars=%d) - issue #116"
+                % (ci, slot["id"] or "-", sum(len(a) for a in slot["args"])),
+                level="WARN", tag="anthropic")
+            continue
+        index, frame = start_tool(slot)
+        yield frame
+        yield from tool_deltas(index, slot, final=True)
+        yield ev("content_block_stop", {"index": index})
+    if late_text:
+        index, frame = start_block({"type": "text", "text": ""})
+        yield frame
+        for txt in late_text:
+            yield text_delta(index, txt)
+        yield ev("content_block_stop", {"index": index})
+    if dropped_tool and finish == "tool_calls" and not (emitted_text or emitted_thinking):
+        finish = "stop"  # Preserve the existing nameless-tool fallback.
+    final = chat_usage_to_anthropic(holder.get("usage"))
+    # issue #42：新版 Anthropic 语义里 message_delta.usage 是**累计完整用量**，
+    # Claude Code / AI SDK 系客户端按它读取最终计量。此前只回 output_tokens，
+    # 输入侧（input/cache_read/cache_creation）全部缺失 -> 客户端输入 token 恒 0。
+    # 口径与非流式 chat_to_messages 完全一致（input + cache_read == prompt_tokens）。
+    yield ev("message_delta", {
+        "delta": {"stop_reason": _stop_reason(finish), "stop_sequence": None},
+        "usage": {
+            "input_tokens": final["input_tokens"],
+            "cache_read_input_tokens": final["cache_read_input_tokens"],
+            "cache_creation_input_tokens":
+                final["cache_creation_input_tokens"],
+            "output_tokens": final["output_tokens"],
+            "output_tokens_details": final["output_tokens_details"],
+        }})
+    yield ev("message_stop", {})
+
+
+def anthropic_error_frame(message, kind="api_error"):
+    """Anthropic 流的终态错误事件（`event: error`）—— 规范里流的唯一错误出口。"""
+    body = {"type": "error",
+            "error": {"type": str(kind or "api_error"),
+                      "message": str(message or "")}}
+    return ("event: error\ndata: " + json.dumps(body, ensure_ascii=False)
+            + "\n\n").encode("utf-8")
+
+
+def estimate_anthropic_tokens(payload):
+    """count_tokens 的本地估算（CJK 感知）—— **不联网**（判据 4）。"""
+    payload = payload if isinstance(payload, dict) else {}
+    chunks = [system_prompt_of(payload)]
+    for m in payload.get("messages") or []:
+        if not isinstance(m, dict):
+            continue
+        c = m.get("content")
+        chunks.append(_text_of_blocks(c) if not isinstance(c, str) else c)
+    try:
+        chunks.append(json.dumps(payload.get("tools") or [], ensure_ascii=False))
+    except Exception:
+        pass
+    text = "\n".join(x for x in chunks if x)
+    cjk = sum(1 for ch in text if ord(ch) > 0x2E80)
+    other = len(text) - cjk
+    return {"input_tokens": max(1, cjk + (other + 3) // 4)}

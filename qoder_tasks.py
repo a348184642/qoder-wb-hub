@@ -1,0 +1,1076 @@
+"""qoder_tasks.py —— Qoder 每日签到、额度与福利包自动化引擎
+
+对应 WorkBuddy 网关的 wb_tasks（成长任务中心），Qoder 的“日常任务中心”是：
+
+1. 每日签到 (daily check-in)：查状态 -> 未签则领取（100 积分），
+   409 ALREADY_CLAIMED 归一化为“今日已签到”。
+2. Pro 升级包 (pro-upgrade)：一次性 +1800 积分，eligibility -> claim。
+3. 额度与套餐：quota/usage 聚合、user/plan 套餐名。
+4. 为看板合成“任务行”视图（status/current/target/reward_credit），
+   让签到中心复用与成长任务一致的表格渲染。
+5. 严格遵守 >= 1.0s 防风控间隔，并使用 qoder_fingerprint 的稳定设备指纹。
+"""
+import sys
+import threading
+import random
+import time
+
+from concurrent.futures import ThreadPoolExecutor, as_completed
+import qoder_accounts
+from qoder_accounts import get_realm_config
+
+_log = lambda msg: None
+
+# ---------------------------------------------------------------------------
+# 面板读路径短缓存
+# ---------------------------------------------------------------------------
+# 看板每次切视图/切账号都会重建任务视图，而各上游小查询（签到状态 / Pro 资格 /
+# 额度 / 套餐）在本机实测每个约 1.2–1.5 秒（TLS/DNS 成本），即使并行也会拖到
+# 1.4 秒左右。这些字段变化极慢（额度/套餐按天，活动按天），因此面板路径做 20 秒
+# 短缓存；**签到/领取等写操作后由调用方 invalidate_panel_cache() 立即失效**，
+# 所以用户点完签到看到的一定是新数据。
+PANEL_CACHE_TTL = 20
+_panel_cache = {}
+_panel_lock = threading.Lock()
+
+
+def invalidate_panel_cache(uid=None):
+    """清除面板短缓存；uid 为空时全部清除（写操作后调用）。"""
+    with _panel_lock:
+        if uid:
+            for k in [k for k in _panel_cache if k[0] == uid]:
+                _panel_cache.pop(k, None)
+        else:
+            _panel_cache.clear()
+
+
+def set_logger(fn):
+    """把任务诊断路由到调用方的日志器（端点吞错时依然可见）。"""
+    global _log
+    _log = fn or (lambda msg: None)
+
+
+# ---------------------------------------------------------------------------
+# 账本健全性（#25）：把「未知」和「0」分开
+# ---------------------------------------------------------------------------
+# 上游对失效/无权益凭证会回一个退化 quota body：userQuota/addOnQuota 全 0（甚至缺键）
+# + isQuotaExceeded=true + expiresAt=CN 永不过期占位 253402214400。它**不是**「余额 0」，
+# 而是「这次没拿到可信余额」。本判定只做两件事：
+#   ① 防止把「未知」当成 0 参与任何计算（否则会误触发限额护栏、误拦账号）；
+#   ② 在看板/日志里如实标注未知，等下一次成功刷新再恢复。
+# 真正的「不覆盖健康快照」由 qoder_accounts.fetch_credits 侧守卫（见 #25 报告），
+# 本层**不做回写**，避免掩盖上游真实状态。
+LEDGER_NEVER_EPOCH = 253402214400
+
+
+def ledger_is_unknown(credits):
+    """True = 该账本是「未知」而非「0」（判定口径见上方注释，仅用于避免误用）。"""
+    if not isinstance(credits, dict):
+        return False
+    if qoder_accounts.effective_remain(credits) or credits.get("size"):
+        return False
+    if not credits.get("exceeded"):
+        return False
+    try:
+        return int(credits.get("expires_at") or 0) >= LEDGER_NEVER_EPOCH
+    except (TypeError, ValueError):
+        return False
+
+
+# ---------------------------------------------------------------------------
+# 单账号：状态聚合
+# ---------------------------------------------------------------------------
+def fetch_task_view(account):
+    """为一个账号合成看板任务视图。
+
+    返回 (tasks, summary)：
+      tasks   - [ {task_code, name, description, status, current, target,
+                   reward_credit, reward_energy} ]
+      summary - {streak_days, energy, travel:{state, ...}, plan, campaigns}
+
+    能力门控是**运行时探测**的（Account.checkin_capability），不再按区域硬编码：
+    国际版同样挂着"每日领取 100 Credits"，只是接口位置/承接方式随官方调整。
+    """
+    tasks = []
+    summary = {
+        "streak_days": 0,
+        "energy": 0,
+        "travel": {"state": "unknown"},
+        "plan": account.plan or "-",
+        "credits": account.credits or {},
+        "realm": account.realm,
+        "campaigns": {"show": False, "claimable": False, "url": "", "items": []},
+    }
+
+    # --- 每日签到：以官方活动平台为准（旧 sash 接口仅在仍然开放时附一行） ---
+    # 这几个上游调用彼此独立，**并行**发出（原先串行可达 3–9 秒，是看板切换
+    # 视图/账号卡顿的主因）；账号文件写入由 Account._SAVE_LOCK 串行化，并行安全。
+    camp, status_pair, pro_pair, credits_res, plan_name = \
+        _fetch_upstream_parallel(account)
+    if plan_name:
+        account.plan = plan_name
+    tasks.append(_campaign_task_row(account, camp, summary))
+    tasks.extend(_extra_campaign_rows(account, camp))
+    ok, st = status_pair
+    if ok:
+        summary["streak_days"] = st["streak_days"]
+    if ok and st.get("active"):
+        # 旧接口仍开放：附上历史签到状态（连续天数/累计天数）
+        if st["today_checked_in"]:
+            l_status, l_desc = "claimed", "今日已签到，明日再来（连续 %d 天，累计 %d 天）" % (
+                st["streak_days"], st["total_claim_days"])
+        else:
+            l_status, l_desc = "completed", "可领取 %d 积分（连续 %d 天，累计 %d 天）" % (
+                st["reward_credits"] or 100, st["streak_days"],
+                st["total_claim_days"])
+        tasks.append({
+            "task_code": "daily_checkin_legacy",
+            "name": "每日签到（旧活动批次）",
+            "description": l_desc,
+            "jump_url": qoder_accounts.account_realm_config(account)["website"] + "/",
+            "status": l_status,
+            "current": 1,
+            "target": 1,
+            "reward_credit": st["reward_credits"] or 100,
+            "reward_energy": 0,
+        })
+
+    # --- Pro 升级包（一次性福利） ---
+    ok2, elig = pro_pair
+    if ok2:
+        if elig:
+            p_status, p_cur = "completed", 1     # 待领取
+            p_desc = "一次性 Pro 升级包，可领取 +1800 积分"
+        else:
+            p_status, p_cur = "claimed", 1       # 已领取或活动结束
+            p_desc = "已领取或当前不可领取"
+        tasks.append({
+            "task_code": "pro_upgrade",
+            "name": "Pro 升级包",
+            "description": p_desc,
+            "status": p_status,
+            "current": p_cur,
+            "target": 1,
+            "reward_credit": 1800,
+            "reward_energy": 0,
+        })
+    else:
+        tasks.append({
+            "task_code": "pro_upgrade",
+            "name": "Pro 升级包",
+            "description": "eligibility 查询失败: %s" % elig,
+            "status": "not_accepted",
+            "current": 0,
+            "target": 1,
+            "reward_credit": 1800,
+            "reward_energy": 0,
+        })
+
+    # --- 额度卡片（energy -> 积分余额；travel -> 福利包状态） ---
+    # #25：退化账本是「未知」而非 0 —— 不当作额度值展示，也不参与任何计算。
+    if ledger_is_unknown(account.credits):
+        summary["credits_unknown"] = True
+        summary["energy"] = None
+        summary["energy_note"] = "余额未知（上次刷新返回退化响应，等待下次成功刷新）"
+    elif account.credits:
+        summary["energy"] = qoder_accounts.effective_remain(account.credits) or 0
+    elif credits_res.get("ok"):
+        summary["energy"] = qoder_accounts.effective_remain(
+            account.credits) or 0
+    if ok2 and elig:
+        summary["travel"] = {"state": "arrived", "reward_credit": 1800}
+    else:
+        summary["travel"] = {"state": "idle", "daily_limit_reached": True}
+
+    summary["plan"] = account.plan or summary["plan"]
+    # 本账号已领取的兑换码（券类活动）：按账号分别保存，看板/接口可直接展示
+    summary["codes"] = [
+        {"campaign": key, "code": code}
+        for key, code in (getattr(account, "campaign_codes", {}) or {}).items()
+        if code
+    ]
+    return tasks, summary
+
+
+def _fetch_upstream_parallel(account, force=False):
+    """并行取回任务视图所需的 5 组上游数据（互不依赖）。
+
+    返回 (campaigns, (ok, status), (ok, elig), credits_res, plan_name)。
+    单个调用失败不影响其余（各自在内部吞错并返回错误结构），因此并行是安全的；
+    账号文件保存已由 Account._SAVE_LOCK 串行化。
+
+    QD_TASKS_DEBUG=1 时把每个子调用的耗时打到 stderr（排查看板卡顿用）。
+    """
+    import os
+    import time as _t
+    from concurrent.futures import ThreadPoolExecutor
+
+    def timed(name, fn):
+        key = (account.uid, name)
+        now = _t.time()
+        if not force:
+            with _panel_lock:
+                hit = _panel_cache.get(key)
+            if hit and now - hit[0] < PANEL_CACHE_TTL:
+                if os.environ.get("QD_TASKS_DEBUG"):
+                    try:
+                        sys.stderr.write("[tasks-debug] %-18s cached\n" % name)
+                        sys.stderr.flush()
+                    except Exception:
+                        pass
+                return hit[1]
+        t0 = now
+        try:
+            out = fn()
+        except Exception:
+            raise
+        else:
+            with _panel_lock:
+                now_i = _t.time()
+                # 顺手清理过期条目，避免长时间运行后字典无界增长
+                for k in [k for k, v in _panel_cache.items()
+                          if now_i - v[0] > 300]:
+                    _panel_cache.pop(k, None)
+                _panel_cache[key] = (now_i, out)
+            return out
+        finally:
+            if os.environ.get("QD_TASKS_DEBUG"):
+                try:
+                    sys.stderr.write("[tasks-debug] %-18s %.2fs\n"
+                                     % (name, _t.time() - t0))
+                    sys.stderr.flush()
+                except Exception:
+                    pass
+
+    with ThreadPoolExecutor(max_workers=5) as ex:
+        f_camp = ex.submit(timed, "campaigns", account.campaigns)
+        f_status = ex.submit(timed, "checkin_status", account.checkin_status)
+        f_pro = ex.submit(timed, "pro_eligibility", account.pro_eligibility)
+        f_credits = ex.submit(timed, "fetch_credits", account.fetch_credits)
+        f_plan = ex.submit(timed, "fetch_plan", account.fetch_plan)
+
+        def _safe(fut, fallback):
+            try:
+                return fut.result()
+            except Exception:
+                return fallback
+
+        camp = _safe(f_camp, {"ok": False, "available": True, "error": "parallel fetch failed",
+                              "campaigns": []})
+        status_pair = _safe(f_status, (False, {"error": "parallel fetch failed"}))
+        pro_pair = _safe(f_pro, (False, "parallel fetch failed"))
+        credits_res = _safe(f_credits, {"ok": False})
+        plan_name = _safe(f_plan, "")
+    return camp, status_pair, pro_pair, credits_res, plan_name
+
+
+def _campaign_task_row(account, camp, summary):
+    """把活动平台状态渲染成看板任务行（task_code=daily_checkin）。
+
+    状态语义：
+      CLAIMABLE + CLAIM_BENEFIT -> "completed"（待领奖，点「一键签到」即自动领取）
+      全部 CLAIMED              -> "claimed"  （今日已领取）
+      其它/无活动               -> "not_accepted"
+    """
+    website = qoder_accounts.account_realm_config(account)["website"]
+    jump = (camp.get("campaign_url") or website + "/activities") \
+        if camp.get("ok") else website + "/activities"
+    items = [{"key": c["campaign_key"] or c["campaign_id"],
+              "title": campaign_title(c),
+              "desc": campaign_desc(c),
+              "detail_url": campaign_link(c),
+              "id": c["campaign_id"],
+              "action_type": c.get("action_type", ""),
+              "claim_status": c.get("claim_status", ""),
+              "required_achievement_key": c.get("required_achievement_key", ""),
+              "achievement_completed": c.get("achievement_completed"),
+              "unavailable_reason": c.get("unavailable_reason", ""),
+              # #25：行里必须带上奖励类型 —— 否则下游「Credits 类」判定永远看到
+              # 空串，会把券类活动也算进每日签到行（券类另有独立行）。
+              "benefit_kind": str((c.get("benefit") or {}).get("kind") or ""),
+              "benefit_amount": (c.get("benefit") or {}).get("amount", 0),
+              "start_at": c["start_at"],
+              "end_at": c["end_at"]} for c in camp.get("campaigns") or []]
+    summary["campaigns"] = {
+        "show": bool(camp.get("show_campaign")),
+        "claimable": bool(camp.get("claimable")),
+        "url": camp.get("campaign_url") or "",
+        "items": items,
+    }
+    if not camp.get("ok"):
+        return {
+            "task_code": "daily_checkin",
+            "name": "每日签到（活动平台）",
+            "description": ("活动平台在本区域不可用" if not camp.get("available")
+                            else "活动状态查询失败: %s" % (camp.get("error") or "?")),
+            "jump_url": jump,
+            "status": "not_accepted",
+            "current": 0,
+            "target": 1,
+            "reward_credit": 0,
+            "reward_energy": 0,
+        }
+    # 每日签到行只统计 Credits 类活动：券类由独立行呈现。
+    # #25 起把「归类」与「领取」拆开（原实现把两者混在一个 action_type 过滤里）：
+    # 已领取后官方可能把该活动的 actionType 换成 VIEW_DETAILS，若在归类阶段就按
+    # action_type 过滤，已领事实会被丢掉，文案误报「暂无可领取」。
+    def _is_daily_reward(c):
+        """Credits 类**有奖励**的活动（归类用，不看 action_type）。
+
+        纳入条件 = kind ∈ ("", "CREDITS") 且满足下面任一条：
+          · benefit_amount > 0 —— 有实际奖励；
+          · action_type ∈ ("", "CLAIM_BENEFIT") —— 旧口径，保持既有行为零变化。
+        为什么不用 action_type 单独判：#25 实测 intl 在已领取后会把该活动的
+        actionType 换成 VIEW_DETAILS；而真正的「详情类活动」特征是没有奖励
+        （amount == 0，见 _test_qoder.py:1546 的 act-detail 夹具）。用「金额 +
+        旧口径」的并集两头都对：已领后降级的 Credits 活动仍算「今日已领取」，
+        纯详情活动仍不进每日行，不带 action_type 的旧场景也不回退。
+        行内字段是 benefit_kind/benefit_amount（items 已扁平化）；喂原始活动
+        dict 的调用方回退读 benefit.kind。
+        """
+        kind = c.get("benefit_kind")
+        if kind is None:
+            kind = (c.get("benefit") or {}).get("kind")
+        if str(kind or "").upper() not in ("", "CREDITS"):
+            return False
+        try:
+            amount = float(c.get("benefit_amount") or 0)
+        except (TypeError, ValueError):
+            amount = 0.0
+        return amount > 0 or str(c.get("action_type") or "") in ("", "CLAIM_BENEFIT")
+
+    def _is_claimable_now(c):
+        """本轮能否真的领取：还要求 action_type ∈ ("", "CLAIM_BENEFIT")。"""
+        return (str(c.get("action_type") or "") in ("", "CLAIM_BENEFIT")
+                and _is_daily_reward(c))
+
+    daily_items = [c for c in items if _is_daily_reward(c)]
+    claimable = [c for c in daily_items
+                 if c["claim_status"] == "CLAIMABLE" and _is_claimable_now(c)]
+    claimed = [c for c in daily_items if c["claim_status"] == "CLAIMED"]
+    # 只按上游明确的成就门槛提示，缺字段不等于新人任务未完成。
+    gated = [c for c in daily_items if qoder_accounts.campaign_needs_achievement(c)]
+    if claimable:
+        amount = sum(c["benefit_amount"] or 0 for c in claimable)
+        keys = "、".join(c["title"] for c in claimable)
+        return {
+            "task_code": "daily_checkin",
+            "name": "每日签到（每日领取 Credits）",
+            "description": "可领取 %s Credits（%s）—— 点「一键签到」自动领取"
+                           % (amount or "-", keys),
+            "jump_url": jump,
+            "status": "completed",
+            "current": 1,
+            "target": 1,
+            "reward_credit": amount,
+            "reward_energy": 0,
+        }
+    if claimed:
+        amount = sum(c["benefit_amount"] or 0 for c in claimed)
+        keys = "、".join(c["title"] for c in claimed)
+        return {
+            "task_code": "daily_checkin",
+            "name": "每日签到（每日领取 Credits）",
+            "description": "今日已领取%s（%s），明日再来"
+                           % ((" +%s Credits" % amount) if amount else "", keys),
+            "jump_url": jump,
+            "status": "claimed",
+            "current": 1,
+            "target": 1,
+            "reward_credit": amount,
+            "reward_energy": 0,
+        }
+    if gated:
+        keys = "、".join(c["title"] for c in gated)
+        reqs = ", ".join(c.get("required_achievement_key") or "?"
+                         for c in gated)
+        return {
+            "task_code": "daily_checkin",
+            "name": "每日签到（每日领取 Credits）",
+            "description": "有活动但需先完成成就：%s（活动 %s）——在官方桌面端"
+                           "完成对应任务后可领" % (reqs, keys),
+            "jump_url": jump,
+            "status": "not_accepted",
+            "current": 0,
+            "target": 1,
+            "reward_credit": sum(c["benefit_amount"] or 0 for c in gated),
+            "reward_energy": 0,
+        }
+    if camp.get("show_campaign"):
+        desc = "活动进行中，当前账号暂无可领取项。"
+    else:
+        desc = "上游未展示活动（showCampaign=false），仅凭此状态无法判断账号资格。"
+        # 只展示已知限制，不能用身份缺失反推出上游为何没展示活动。
+        if account.realm == "intl" and camp.get("machine_headers") == "omitted":
+            desc += ("本次未发送原生机器身份（identity=%s，machine_headers=omitted）；"
+                     "国际版请检查 UMID 组件（可运行 python _install_umid.py，Docker 可检查组件挂载）。"
+                     % (camp.get("identity") or "unknown"))
+    desc += qoder_accounts.CAMPAIGN_DESKTOP_LOGIN_HINT
+    return {
+        "task_code": "daily_checkin",
+        "name": "每日签到（每日领取 Credits）",
+        "description": desc,
+        "jump_url": jump,
+        "status": "not_accepted",
+        "current": 0,
+        "target": 1,
+        "reward_credit": 0,
+        "reward_energy": 0,
+    }
+
+
+def _extra_campaign_rows(account, camp):
+    """把「非 Credits 奖励」的活动渲染成独立任务行（如奶茶免单卡）。
+
+    官方活动平台里 `benefit.kind` 决定奖励形态：
+      CREDITS        -> 每日 100 等，由 daily_checkin 行统一呈现
+      REDEMPTION_CODE/REDEMPTION_COUPON/COUPON -> 兑换码/券（如「奶茶免单卡」），
+                      领取后代码必须展示给用户（官方客户端是二维码+兑换码）
+    状态语义与官方前端一致：
+      CLAIMABLE -> completed（待领奖）；CLAIMED -> claimed（已领，附兑换码）
+      REDEMPTION_CODE_OUT_OF_STOCK -> 今日名额已发完，次日 10:00 再试
+      ACHIEVEMENT_NOT_COMPLETED    -> 需先完成指定成就（新人任务）
+    """
+    rows = []
+    for c in camp.get("campaigns") or []:
+        kind = str((c.get("benefit") or {}).get("kind") or "").upper()
+        if kind in ("", "CREDITS"):
+            continue          # Credits 类已由 daily_checkin 行呈现
+        key = c.get("campaign_key") or c.get("campaign_id")
+        status_raw = str(c.get("claim_status") or "").upper()
+        zh_name = campaign_title(c)
+        zh_desc = campaign_desc(c)
+        link = campaign_link(c) or (camp.get("campaign_url") or "")
+        reason = str(c.get("unavailable_reason") or "").upper()
+        need = str(c.get("required_achievement_key") or "")
+        label = {"REDEMPTION_CODE": "兑换码", "REDEMPTION_COUPON": "兑换券",
+                 "COUPON": "优惠券"}.get(kind, kind or "奖励")
+        reward_text = "%s ×%s" % (label, c["benefit"]["amount"] or 1)
+        code = (account.campaign_codes or {}).get(c["campaign_id"])             if hasattr(account, "campaign_codes") else ""
+        if status_raw == "CLAIMED":
+            row_status = "claimed"
+            desc = "已领取：%s" % reward_text
+            if code:
+                desc += "，兑换码 %s（在官方活动页可扫码）" % code
+            else:
+                desc += "，兑换码发放确认中"
+        elif status_raw == "CLAIMABLE":
+            row_status = "completed"
+            desc = "可领取：%s —— 点「一键签到」自动领取" % reward_text
+        elif reason == "REDEMPTION_CODE_OUT_OF_STOCK":
+            row_status = "not_accepted"
+            desc = ("今日名额已发完（每日 10:00 刷新，次日再来）：%s" % reward_text)
+        elif qoder_accounts.campaign_needs_achievement(c):
+            row_status = "not_accepted"
+            desc = "需先在官方桌面端完成新人任务（成就 %s）后可领：%s" % (
+                need or "?", reward_text)
+        elif reason in ("CAMPAIGN_NOT_ACTIVE",):
+            row_status, desc = "not_accepted", "活动已结束/未开始：%s" % reward_text
+        elif c.get("end_at") and c["end_at"] < time.time():
+            row_status, desc = "not_accepted", "活动已结束：%s" % reward_text
+        else:
+            row_status = "not_accepted"
+            desc = "暂不可领取%s：%s" % (("（%s）" % reason) if reason else "",
+                                     reward_text)
+        if zh_desc:
+            desc = "%s（%s）" % (desc, zh_desc)
+        rows.append({
+            "task_code": "campaign:%s" % key,
+            "name": zh_name,
+            "description": desc,
+            "jump_url": link,
+            "status": row_status,
+            "current": 1 if row_status in ("completed", "claimed") else 0,
+            "target": 1,
+            "reward_credit": 0,
+            "reward_energy": 0,
+            "reward_text": reward_text,
+            "code": code,
+        })
+    return rows
+
+
+def _acct_name(a):
+    return (a.nickname or a.uid[:8]).strip()
+
+
+# 活动中文名兜底（服务端 placements 没带 content.zh 时用；前缀匹配）
+CAMPAIGN_NAME_FALLBACK = {
+    "act-20260928-620": "新人任务：发布 Qoder 站点领奶茶免单卡",
+    "act-20260928": "新人任务：发布 Qoder 站点领奶茶免单卡",
+    "act-20260930": "每天领 100 Credits",
+    "act-20260923": "每天领 100 Credits",
+    "act-20260901-922": "限时福利：专业版/高级版首月 Credits 翻倍",
+    "act-20260901": "全新 Qoder 上线福利",
+}
+
+
+def campaign_title(c):
+    """活动中文名：官方 content.zh.title 优先，其次内置兜底，最后回退 key。"""
+    c = c or {}
+    t = str(c.get("title_zh") or "").strip()
+    if t:
+        return t
+    key = str(c.get("campaign_key") or c.get("campaign_id") or "")
+    if key in CAMPAIGN_NAME_FALLBACK:
+        return CAMPAIGN_NAME_FALLBACK[key]
+    for prefix, name in CAMPAIGN_NAME_FALLBACK.items():
+        if key.startswith(prefix):
+            return name
+    kind = str((c.get("benefit") or {}).get("kind") or "").upper()
+    return {"REDEMPTION_CODE": "限时活动（兑换码）",
+            "REDEMPTION_COUPON": "限时活动（兑换券）",
+            "COUPON": "限时活动（优惠券）",
+            "CREDITS": "限时活动（Credits）"}.get(kind) or (key or "限时活动")
+
+
+def campaign_desc(c):
+    """活动官方中文说明（content.zh.description）。"""
+    return str((c or {}).get("desc_zh") or "").strip()
+
+
+def campaign_link(c):
+    """活动详情页（优先官方 detailUrl，如 docs 活动页），其次 campaignUrl。"""
+    return str((c or {}).get("detail_url") or "").strip()
+
+
+def _campaign_state_cn(c):
+    """把活动状态归一成面板分类。"""
+    st = str(c.get("claim_status") or "").upper()
+    rs = str(c.get("unavailable_reason") or "").upper()
+    if st == "CLAIMABLE":
+        return "claimable"
+    if st == "CLAIMED":
+        return "claimed"
+    if rs == "REDEMPTION_CODE_OUT_OF_STOCK":
+        return "out_of_stock"
+    if rs == "CAMPAIGN_NOT_ACTIVE":
+        return "inactive"
+    if rs == "RISK_BLOCKED":
+        return "risk_blocked"
+    if qoder_accounts.campaign_needs_achievement(c):
+        return "task_required"
+    return "ineligible"
+
+
+def aggregate_campaign_rows(accounts, gap=0.0, *, diagnostics=None):
+    """uid=all：把全部账号的活动**按活动聚合成行**，并给出每账号资格明细。
+
+    按账号区分可领、已领、名额发完和任务门槛；没返回活动与查询失败单列，
+    均不推断资格。批量领取仍然只对上游判定可领的活动发起。
+
+    返回 (rows, codes)：rows 为任务行；codes 为各账号已领取的兑换码明细。
+    """
+    merged = {}          # campaign_key -> 样例活动、按状态分组、已返回的账号索引
+    codes = []
+    checked = []
+    total = len(accounts)
+    for idx, acc in enumerate(accounts):
+        try:
+            st = acc.campaigns()
+        except Exception:
+            st = {"ok": False}
+        for cid, code in (getattr(acc, "campaign_codes", {}) or {}).items():
+            if code:
+                codes.append({"account": acc.uid, "nickname": _acct_name(acc),
+                              "realm": acc.realm, "campaign_id": cid,
+                              "campaign": cid, "code": code,
+                              "url": (acc.campaign_status or {}).get("campaign_url") or ""})
+        ok = bool(st.get("ok"))
+        name = _acct_name(acc)
+        checked.append((name, ok))
+        if not ok:
+            continue
+        for c in st.get("campaigns") or []:
+            key = c["campaign_key"] or c["campaign_id"]
+            slot = merged.setdefault(key, {"c": c, "by": {}, "seen": set()})
+            if idx not in slot["seen"]:
+                slot["seen"].add(idx)
+                slot["by"].setdefault(_campaign_state_cn(c), []).append(name)
+    if diagnostics is not None:
+        diagnostics["queries_ok"] = sum(ok for _, ok in checked)
+    for slot in merged.values():
+        for idx, (name, ok) in enumerate(checked):
+            if idx not in slot["seen"]:
+                state = "not_listed" if ok else "query_failed"
+                slot["by"].setdefault(state, []).append(name)
+
+    ORDER = ("claimable", "claimed", "out_of_stock", "task_required",
+             "risk_blocked", "inactive", "ineligible", "not_listed", "query_failed")
+    LABEL = {"claimable": "可领", "claimed": "已领", "out_of_stock": "名额发完",
+             "task_required": "需先完成任务", "risk_blocked": "风控拦截",
+             "inactive": "活动已结束", "ineligible": "暂不可领",
+             "not_listed": "上游未展示", "query_failed": "查询失败"}
+    rows = []
+    for key, slot in merged.items():
+        c = slot["c"]
+        by = slot["by"]
+        parts = ["%s %d/%d：%s" % (LABEL[k], len(by[k]), total, "、".join(by[k]))
+                 for k in ORDER if by.get(k)]
+        kind = str((c.get("benefit") or {}).get("kind") or "").upper()
+        amount = (c.get("benefit") or {}).get("amount") or 0
+        if kind in ("", "CREDITS"):
+            reward_text, reward_credit = "", amount
+        else:
+            label = {"REDEMPTION_CODE": "兑换码", "REDEMPTION_COUPON": "兑换券",
+                     "COUPON": "优惠券"}.get(kind, kind or "奖励")
+            reward_text, reward_credit = "%s ×%s" % (label, amount or 1), 0
+        if by.get("claimable"):
+            status = "completed"
+        elif by.get("claimed") and not by.get("claimable"):
+            status = "claimed"
+        else:
+            status = "not_accepted"
+        zh_name = campaign_title(c)
+        zh_desc = campaign_desc(c)
+        desc_all = "；".join(parts)
+        if zh_desc:
+            desc_all = "%s（%s）" % (desc_all, zh_desc)
+        rows.append({
+            "task_code": "campaign:%s" % key,
+            "name": zh_name,
+            "description": desc_all,
+            "jump_url": campaign_link(c) or (
+                c.get("placements", [{}])[0].get("campaignUrl")
+                if c.get("placements") else ""),
+            "status": status,
+            "current": 1 if status in ("completed", "claimed") else 0,
+            "target": 1,
+            "reward_credit": reward_credit,
+            "reward_energy": 0,
+            "reward_text": reward_text,
+            "accounts_by_state": by,
+        })
+    rows.sort(key=lambda r: (r["status"] != "completed", r["status"] != "claimed",
+                             r["name"]))
+    return rows, codes
+
+
+def fetch_tasks_view(pool, realm=None, uid=None):
+    """看板 /tasks 聚合：选定账号的任务行 + 全部可操作账号列表。
+
+    任务中心列出所有启用账号（不再按区域过滤）；签到能力由运行时探测决定，
+    接口不存在的区域会显示明确原因而不是空白。
+    """
+    if not pool or not pool.accounts:
+        return {"tasks": [], "summary": {}, "accounts": [],
+                "msg": "未找到可用账号"}
+    # issue #102：签到/福利口径与推理解耦（禁用但开了开关的账号仍列出）
+    eligible = [a for a in pool.accounts
+                if a.checkin_eligible()
+                and (not realm or a.realm == realm)]
+    if not eligible:
+        return {"tasks": [], "summary": {}, "accounts": [],
+                "msg": "未找到可用账号（账号已禁用、缺少凭证或不属于该区域）"}
+    acct_list = [{"uid": a.uid, "nickname": a.nickname or a.uid[:8],
+                  "realm": a.realm} for a in eligible]
+    if not uid or uid == "all":
+        # 全部账号：按"活动"聚合，逐个账号标注资格（可查看谁有资格/谁没有），
+        # 批量领取仍由 run_batch_checkin 逐账号判断（只对服务端判定可领的账号发起）
+        diagnostics = {}
+        tasks, codes = aggregate_campaign_rows(eligible, diagnostics=diagnostics)
+        energy = 0
+        unknown_uids = []
+        for a in eligible:
+            if ledger_is_unknown(getattr(a, "credits", None)):
+                unknown_uids.append(a.uid)   # 未知不并入合计（不当作 0 累加）
+                continue
+            try:
+                energy += int(qoder_accounts.effective_remain(a.credits) or 0)
+            except Exception:
+                pass
+        summary = {"mode": "all", "realm": realm or "",
+                   "accounts_total": len(eligible), "energy": energy,
+                   "streak_days": 0, "travel": {"state": "unknown"},
+                   "plan": "全部账号", "codes": codes,
+                   "credits": {"remain": energy}}
+        if unknown_uids:
+            # 只在真的出现未知时追加（健康路径的载荷保持原样）
+            summary["credits_unknown_accounts"] = unknown_uids
+        view = {"tasks": tasks, "summary": summary, "account": None,
+                "accounts": acct_list, "mode": "all"}
+        if not tasks:
+            queries_ok = diagnostics["queries_ok"]
+            if not queries_ok:
+                view["msg"] = "活动状态查询失败，请稍后重试或查看运行日志。"
+            else:
+                view["msg"] = ("查询成功的账号均未返回活动。" if queries_ok < len(eligible)
+                               else "这些账号当前都没有上游返回的活动。")
+                if queries_ok < len(eligible):
+                    view["msg"] += "部分账号查询失败。"
+                view["msg"] += qoder_accounts.CAMPAIGN_DESKTOP_LOGIN_HINT
+        return view
+    acc = None
+    if uid:
+        target = pool.get(uid)
+        if target and target in eligible:
+            acc = target
+    if acc is None:
+        acc = eligible[0]
+    tasks, summary = fetch_task_view(acc)
+    return {"tasks": tasks, "summary": summary, "account": acc.public(),
+            "accounts": acct_list}
+
+
+# ---------------------------------------------------------------------------
+# 单账号：签到执行
+# ---------------------------------------------------------------------------
+def run_checkin(account, gap=1.0, only_daily=False, claim_gap=None):
+    """为一个账号执行签到闭环。返回 {ok, logs, earned_credit, credits}；
+    活动平台路径另带 message/claimed/next_available_at/next_available_note
+    （原样带出 campaign_checkin 的结论，供 HTTP 层透传；旧 sash 兜底路径不带）。
+
+    顺序（与官方现状一致）：
+      1. **活动平台**（campaign-checkin）：当前"每日领取 100 Credits"等限时活动
+         的真实入口——带桌面端请求头列出活动 → 对 CLAIMABLE 的 Credits 活动
+         POST /claim（幂等，已领过返回 replayed）。双区域通用。
+      2. 旧 sash 签到接口：活动平台没拿到东西时兜底（老账号/老活动仍可能有效）。
+
+    only_daily=True：只做"每日签到领积分"（Credits 类活动），不触碰兑换码/券类
+    福利与 Pro 包——账号面板的「每日签到」按钮走这条。
+
+    间隔语义（分工，切勿重复 clamp）：
+      gap             调用方决定的请求节奏（秒），默认 1.0；None = 交给 accounts 层
+                      的安全默认（CLAIM_GAP_DEFAULT）。
+      claim_gap       活动平台**内部相邻两次 claim** 的间隔（秒）；None（默认）=
+                      跟随 gap。0 是合法值（不等待），因此这里只做 is None 判断，
+                      既不用 falsy 判断，也不在本层 max(1.0, ...) 之类地 clamp。
+    """
+    settle = 1.0 if gap is None else max(0.0, float(gap))
+    # 透传给活动平台内部：只有调用方显式给了 claim_gap 才覆盖 gap（gap=0 不丢）
+    camp_gap = settle if claim_gap is None else max(0.0, float(claim_gap))
+    only_kinds = ("", "CREDITS") if only_daily else None
+    logs = []
+    name = account.nickname or account.uid[:8]
+    logs.append(f"开始为账号 [{name}] 执行每日签到...")
+
+    # --- 1) 活动平台（官方现行机制） ---
+    camp = account.campaign_checkin(gap=camp_gap, only_kinds=only_kinds)
+    earned = 0
+    if camp.get("claimed"):
+        keys = "、".join(qoder_accounts.campaign_label(c) for c in camp["claimed"])
+        earned = int(camp.get("earned") or 0)
+        if only_daily and not earned:
+            logs.append(f"— [{name}] 上游确认处理（{keys}），本次未新增积分")
+        else:
+            logs.append(f"✓ [{name}] 活动领取成功 +{earned} Credits（{keys}）")
+        for item in camp.get("codes") or []:
+            logs.append(f"🎟 [{name}] {item['campaign']} 兑换码：{item['code']}"
+                        f"（官方活动页可扫码兑换）")
+    elif camp.get("blocked"):
+        # issue #130：单账号池也会遇到 SAME_PERSON_ALREADY_CLAIMED —— 上游按
+        # 「人」去重（同一机器身份算一人），不是「池里还有别的号」。此时本轮
+        # 确实没有什么可领，继续每天重试只会重复被拒，所以：① 文案说人话并
+        # 透出原始 failureCode；② 盖本地签到章，避免调度器每轮重复打上游。
+        codes = ", ".join(b.get("failure_code") or "?" for b in camp["blocked"])
+        logs.append(f"✓ [{name}] 本轮无需再领：上游按「人」去重（{codes}）"
+                    f"—— 该身份今天已领过（可能来自官方客户端/同一设备的其它账号），"
+                    f"单账号池也会出现这个结论，不是本号凭证问题")
+        try:
+            account._stamp_checkin()
+        except Exception:
+            pass
+    elif camp.get("already"):
+        keys = "、".join(qoder_accounts.campaign_label(c) for c in camp["already"])
+        logs.append(f"✓ [{name}] 今日活动奖励已领取（{keys}）")
+        for item in camp.get("codes") or []:
+            logs.append(f"🎟 [{name}] {item['campaign']} 兑换码：{item['code']}"
+                        f"（官方活动页可扫码兑换）")
+    elif camp.get("ok"):
+        logs.append(f"— [{name}] {camp.get('message')}")
+        for item in camp.get("codes") or []:
+            logs.append(f"🎟 [{name}] {item['campaign']} 兑换码：{item['code']}"
+                        f"（官方活动页可扫码兑换）")
+    elif not camp.get("errors"):
+        logs.append(f"! [{name}] 活动平台查询失败：{camp.get('error')}")
+
+    if camp.get("errors"):
+        detail = "；".join(str(e) for e in camp["errors"])[:200]
+        logs.append(f"! [{name}] 活动领取未成功：{detail}")
+        if not (camp.get("claimed") or camp.get("already") or camp.get("blocked")):
+            # 这个账号已走到领取阶段；不要把服务端拒绝变成旧端点的再次领取。
+            return {"ok": False, "logs": logs, "earned_credit": 0,
+                    "message": camp.get("message") or detail, "error": detail}
+
+    if (camp.get("claimed") or camp.get("already") or camp.get("ok")
+            or camp.get("blocked")):
+        for item in camp.get("pending") or []:
+            logs.append("⏳ [%s] %s：今日名额已发完，次日 10:00 后自动重试"
+                        % (name, qoder_accounts.campaign_label(item)))
+        for item in camp.get("locked") or []:
+            logs.append("🔒 [%s] %s：需先在官方桌面端完成新人任务（成就 %s）"
+                        % (name, qoder_accounts.campaign_label(item),
+                           item.get("required_achievement_key") or "?"))
+        # 余额与套餐并行刷新（各 ~1.2s，串行会白白多等一个 RTT）；
+        # 两者都是 best-effort，失败不影响签到结论。
+        if settle > 0:
+            time.sleep(min(settle, 0.3))
+        with ThreadPoolExecutor(max_workers=2) as _pool:
+            _fc = _pool.submit(account.fetch_credits)
+            _fp = _pool.submit(account.fetch_plan)
+            try:
+                if _fc.result(timeout=20).get("ok"):
+                    logs.append(f"  当前额度余额: {account.credits.get('remain', 0)}")
+            except Exception:
+                pass
+            try:
+                _fp.result(timeout=20)
+            except Exception:
+                pass
+        # 活动平台的结论字段**原样带出**（供 /accounts/checkin 的 result 项透传到
+        # 前端）：只带出、不改写语义，proxy 的 msg 仍取 logs 尾行。
+        #   message             活动平台结论文本（campaign_checkin 的 message）
+        #   claimed             本轮**真实新增**的活动名（字符串列表；前端判据是
+        #                       Array.isArray + typeof === 'string'，故给名字而非原始 dict）
+        #   next_available_at   下一个「每日 10:00（UTC+8）」的 epoch 秒
+        #   next_available_note 同一时刻的可读文本（UTC+8 固定呈现）
+        return {"ok": True, "logs": logs, "earned_credit": earned,
+                "credits": account.credits, "campaign": camp.get("message"),
+                "message": camp.get("message"),
+                "state": ("claimed" if earned > 0 else "already_claimed"
+                          if camp.get("already") or camp.get("blocked") else "no_credit"),
+                "claimed": [qoder_accounts.campaign_label(c)
+                            for c in camp.get("claimed") or []],
+                # issue #130：上游按人去重时的原始码（本轮无需再领，已盖签到章）
+                "blocked": [b.get("failure_code")
+                            for b in camp.get("blocked") or []],
+                "next_available_at": camp.get("next_available_at"),
+                "next_available_note": camp.get("next_available_note")}
+
+    # --- 2) 旧 sash 签到接口兜底 ---
+    # Account.checkin() 内部已带状态前置与 DISABLED 守卫（不硬 claim）
+    res2 = account.checkin()
+    if res2.get("ok"):
+        if res2.get("unavailable") or res2.get("disabled"):
+            logs.append(f"— [{name}] {res2.get('msg')}，本次跳过")
+            return {"ok": True, "logs": logs, "earned_credit": 0,
+                    "credits": account.credits, "state": "no_credit", "message": res2.get("msg"),
+                    "unavailable": bool(res2.get("unavailable")),
+                    "disabled": bool(res2.get("disabled"))}
+        if res2.get("already"):
+            logs.append(f"✓ [{name}] {res2.get('msg')}")
+        else:
+            earned = int(res2.get("reward_credits") or 0)
+            logs.append(f"✓ [{name}] 签到成功 +{earned} 积分（连续 {res2.get('streak_days', '-')} 天）")
+    else:
+        logs.append(f"! [{name}] 签到失败: {res2.get('error')}")
+        return {"ok": False, "logs": logs, "earned_credit": 0,
+                "error": res2.get("error")}
+
+    # 签到后刷新额度与套餐快照（发放有秒级延迟，失败不影响签到结果）
+    time.sleep(settle)
+    if account.fetch_credits().get("ok"):
+        remain = qoder_accounts.effective_remain(account.credits) or 0
+        logs.append(f"  当前额度余额: {remain}")
+    account.fetch_plan()
+    return {"ok": True, "logs": logs, "earned_credit": earned,
+            "credits": account.credits, "message": res2.get("msg"),
+            "state": ("claimed" if earned > 0 else "already_claimed"
+                      if res2.get("already") else "no_credit")}
+
+
+# Pro 升级包一次性奖励面额：上游 eligibility/claim 目前不回传金额，故此处兜底；
+# 若将来 qoder_accounts 在响应里给出 amount，则优先采用真实值（不硬编码）。
+PRO_REWARD_CREDIT = 1800
+
+
+def run_pro_claim(account):
+    """领取一次性 Pro 升级包（+1800）。返回 {ok, logs, earned_credit,
+    already_claimed, state, msg, credits}。
+
+    幂等语义：上游把"已领取"归一成**成功**（qoder_accounts.Account.pro_claim
+    对 HTTP 409 / ALREADY 返回 ok=True + already=True，见 qoder_accounts.py:1316-1317），
+    所以必须区分两件事——
+      · state="claimed_now"     本轮真实新增 → 才计入 earned_credit；
+      · state="already_claimed" 本就已领取   → earned_credit 记 0，只如实回报事实。
+    否则批量汇总的 credit_added 每次都会虚增 +1800（历史缺陷）。
+    """
+    logs = []
+    name = account.nickname or account.uid[:8]
+    ok, elig = account.pro_eligibility()
+    if not ok:
+        logs.append(f"! [{name}] Pro 升级包资格查询失败: {elig}")
+        return {"ok": False, "logs": logs, "earned_credit": 0,
+                "already_claimed": False, "state": "error",
+                "msg": "资格查询失败: %s" % elig}
+    if not elig:
+        # 资格为假 = 已领过或活动未开放（端点 404/403/410 亦归此，见 accounts:1297-1300）
+        logs.append(f"— [{name}] Pro 升级包不可领取（已领或活动未开放）")
+        return {"ok": True, "logs": logs, "earned_credit": 0,
+                "already_claimed": False, "state": "not_available",
+                "msg": "不可领取（已领或活动未开放）"}
+    res = account.pro_claim()
+    if not res.get("ok"):
+        logs.append(f"! [{name}] Pro 升级包领取失败: {res.get('error')}")
+        return {"ok": False, "logs": logs, "earned_credit": 0,
+                "already_claimed": False, "state": "error",
+                "msg": "领取失败: %s" % (res.get("error") or "?"),
+                "credits": account.credits}
+    if res.get("already"):
+        # 上游 409/ALREADY：本轮没有发放，不等待秒级延迟、不计数
+        logs.append(f"✓ [{name}] {res.get('msg')}（不重复发放，本次不计新增）")
+        return {"ok": True, "logs": logs, "earned_credit": 0,
+                "already_claimed": True, "state": "already_claimed",
+                "msg": "已领取（不重复发放，本次不计新增）",
+                "credits": account.credits}
+    logs.append(f"✓ [{name}] {res.get('msg')}")
+    time.sleep(1.0)          # 发放有秒级延迟，先等一下再取余额快照
+    if account.fetch_credits().get("ok"):
+        logs.append(f"  当前额度余额: {account.credits.get('remain', 0)}")
+    earned = int(res.get("amount") or 0) or PRO_REWARD_CREDIT
+    return {"ok": True, "logs": logs, "earned_credit": earned,
+            "already_claimed": False, "state": "claimed_now",
+            "msg": "领取成功 +%d 积分" % earned,
+            "credits": account.credits}
+
+
+# ---------------------------------------------------------------------------
+# 批量：看板「一键签到领积分」/「领取福利包」
+# ---------------------------------------------------------------------------
+def _checkin_workers():
+    try:
+        return max(1, min(8, int(os.environ.get("QD_CHECKIN_CONCURRENCY") or 3)))
+    except Exception:
+        return 3
+
+
+def run_batch_checkin(targets, gap=1.0, inter_gap=1.5):
+    """批量签到（并发执行）。返回 {ok, logs, credit_added, accounts_count}。
+
+    为什么并发：签到是「每账号一次上游往返」，串行时 5 个账号要等 5 个 RTT +
+    5 次 inter_gap（旧默认 1.5s），面板上就是「点了半天没反应」。现在默认
+    3 个并发（`QD_CHECKIN_CONCURRENCY` 可调 1–8），并在每个账号启动前加
+    0~0.8s 抖动，避免同一秒打同一上游形成机器枪特征。
+
+    日志仍按**账号顺序**输出（与并发无关），保证可读。
+    """
+    accounts = [a for a in (targets or []) if a is not None]
+    if not accounts:
+        return {"ok": False, "logs": ["没有可签到的账号"],
+                "credit_added": 0, "accounts_count": 0}
+    total = 0
+    done = 0
+    blocks = [None] * len(accounts)
+
+    def _one(idx, acc):
+        # 抖动：**只给非首个任务**加 0~0.3s 错开，避免同一毫秒打上游；
+        # 首个任务立即开始（否则 N 个任务各抖 0.8s，反而比串行还慢）。
+        if idx:
+            try:
+                time.sleep(random.uniform(0, 0.3))
+            except Exception:
+                pass
+        nick = acc.nickname or acc.uid[:8]
+        res = run_checkin(acc, gap=gap)
+        lines = ["====== 正在为账号 [%s (%s)] 执行每日签到 (%d/%d) ======"
+                 % (nick, acc.uid, idx + 1, len(accounts))]
+        lines.extend("  " + str(x) for x in (res.get("logs") or []))
+        return res, lines
+
+    workers = _checkin_workers()
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        futures = {pool.submit(_one, i, acc): i
+                   for i, acc in enumerate(accounts)}
+        for fut in as_completed(futures):
+            idx = futures[fut]
+            try:
+                res, lines = fut.result()
+            except Exception as exc:
+                res, lines = ({"ok": False}, ["! 签到异常: %s" % exc])
+            blocks[idx] = lines
+            total += int(res.get("earned_credit") or 0)
+            done += 1 if res.get("ok") else 0
+
+    combined = []
+    for block in blocks:
+        if block:
+            combined.extend(block)
+    combined.append("====== 全部 %d 个账号签到完毕（并发 %d），累计新增积分: +%d ======"
+                    % (len(accounts), workers, total))
+    for line in combined:
+        _log(line)
+    return {"ok": done > 0, "logs": combined, "credit_added": total,
+            "accounts_count": len(accounts)}
+
+
+def run_batch_pro_claim(targets, gap=1.0, inter_gap=1.5):
+    """批量领取福利包。返回 {ok, logs, credit_added, accounts_count,
+    already_count, results, msg}。
+
+    credit_added **只累计本轮真实新增**：已领取（already）与不可领取都记 0，
+    看板「+N 积分」不会再被"本来就已领过"的账号虚增（历史缺陷）。
+    """
+    combined, total, results = [], 0, []
+    already_count = 0
+    for i, acc in enumerate(targets):
+        nick = acc.nickname or acc.uid[:8]
+        res = run_pro_claim(acc)
+        total += res.get("earned_credit") or 0
+        if res.get("already_claimed"):
+            already_count += 1
+        msg = res.get("msg") or (res.get("logs") or [""])[-1]
+        results.append({"uid": acc.uid, "nickname": nick,
+                        "action": "pro_claim", "msg": msg,
+                        "state": res.get("state") or "",
+                        "already_claimed": bool(res.get("already_claimed")),
+                        "reward_credit": res.get("earned_credit") or 0})
+        for line in res.get("logs") or []:
+            combined.append(line)
+        if i < len(targets) - 1:
+            time.sleep(inter_gap)
+    if already_count:
+        combined.append("====== %d 个账号的 Pro 升级包此前已领取，本次不计新增 ======"
+                        % already_count)
+    summary_msg = "\n".join(f"{r['nickname']}: {r['msg']}" for r in results)
+    return {"ok": True, "logs": combined, "credit_added": total,
+            "accounts_count": len(targets), "already_count": already_count,
+            "results": results, "msg": summary_msg}
+
+
+# ---------------------------------------------------------------------------
+# 保活（token refresh 巡检）
+# ---------------------------------------------------------------------------
+def run_keepalive(pool, force=False, threshold_seconds=4 * 3600):
+    """刷新凭证：force=True 刷新全部；否则只刷新剩余寿命不足阈值的账号。
+
+    返回 {refreshed, failed, failed_uids, logs}。
+    failed_uids（#25 a）：本轮刷新失败的账号 uid —— 调度器据此把**同轮后续步骤**
+    （签到 / 额度快照）里这些账号整体排除；否则会拿刚失效的 token 继续打上游，
+    上游回的退化 body 会被写进账本，把健康余额覆盖成 0。
+    """
+    logs, refreshed, failed = [], 0, 0
+    failed_uids = []
+    now = time.time()
+    for acc in list(pool.accounts if pool else []):
+        if not acc.enabled or not acc.access_token:
+            continue
+        remain = (acc.expires_at or 0) - now
+        if not force and remain > threshold_seconds:
+            continue
+        nick = acc.nickname or acc.uid[:8]
+        if force or remain <= threshold_seconds:
+            logs.append(f"账号 [{nick}] Token 剩余 {_fmt_eta(remain)}，执行主动保活刷新...")
+            if acc.refresh():
+                refreshed += 1
+                logs.append(f"✓ 账号 [{nick}] Token 保活刷新成功（{_fmt_eta((acc.expires_at or 0) - time.time())}）")
+            else:
+                failed += 1
+                failed_uids.append(acc.uid)
+                logs.append(f"! 账号 [{nick}] Token 保活刷新失败: {acc.last_error}")
+            time.sleep(1.0)
+    if not logs:
+        logs.append("所有账号 Token 均未临近过期，无需刷新")
+    for line in logs:
+        _log(line)
+    return {"refreshed": refreshed, "failed": failed,
+            "failed_uids": failed_uids, "logs": logs}
+
+
+def _fmt_eta(seconds):
+    if seconds <= 0:
+        return "已过期"
+    if seconds >= 86400:
+        return "%.1f 天" % (seconds / 86400)
+    if seconds >= 3600:
+        return "%.1f 小时" % (seconds / 3600)
+    return "%d 分钟" % int(seconds / 60)
