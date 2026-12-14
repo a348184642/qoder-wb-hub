@@ -43,11 +43,20 @@ ENV PYTHONUNBUFFERED=1 \
     WB_CONFIG_PATH=/app/wb_data/config.json \
     WB_AUTH_DIR=/app/wb_auths \
     WB_STATE_FILE=/app/wb_data/state.json \
+    WB_TRAE_DATA_DIR=/app/wb_data/trae \
+    WB_PID_FILE=/tmp/wb2api.pid \
+    MINIMAX_POOL_FILE=/app/wb_data/minimax_accounts.json \
+    MINIMAX_AUTH_FILE=/app/wb_data/minimax_auth.json \
+    DOUBAO_POOL_FILE=/app/wb_data/doubao_accounts.json \
+    CODEARTS_POOL_FILE=/app/wb_data/codearts_accounts.json \
+    CODEARTS_SLOT_ROOT=/app/wb_data/codearts_slots \
+    IDEAUTH_POOL_DIR=/app/wb_data/ideauth \
+    CHROME_PATH=/usr/bin/chromium-browser \
     TZ=Asia/Shanghai
 
 WORKDIR /app
 
-RUN apk add --no-cache tzdata ca-certificates gcompat libstdc++ libgcc bash wget && \
+RUN apk add --no-cache tzdata ca-certificates gcompat libstdc++ libgcc bash wget chromium && \
     cp /usr/share/zoneinfo/${TZ} /etc/localtime && \
     echo "${TZ}" > /etc/timezone
 

@@ -3539,9 +3539,9 @@ input[type=text]:focus,input[type=search]:focus,input[type=password]:focus,input
       <button class="main-nav-btn" id="btnNavSettings" onclick="switchMainTab('settings')">
         设置
       </button>
-      <a class="main-nav-btn" href="/panel/" target="_blank" rel="noopener" style="text-decoration:none" title="管理 WorkBuddy / Trae / MiniMax / 豆包 / 华为云 CodeArts / Gemini 账号与签到">
-        多平台面板 ↗
-      </a>
+      <button class="main-nav-btn" id="btnNavPlatforms" onclick="switchMainTab('platforms')">
+        多平台
+      </button>
     </nav>
   </div>
   <div class="header-right">
@@ -4424,6 +4424,143 @@ input[type=text]:focus,input[type=search]:focus,input[type=password]:focus,input
       </div>
       <div id="logTerminalBody" style="height:620px;overflow-y:auto;padding:10px 12px;background:#090d16;color:#cbd5e1" onscroll="handleLogTerminalScroll()">
         <div class="log-empty">正在拉取网关日志...</div>
+      </div>
+    </div>
+  </div>
+
+
+  <div id="pagePlatforms" class="main-page">
+    <style>
+      .hub-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(420px,1fr));gap:16px;margin-top:14px}
+      @media(max-width:640px){.hub-grid{grid-template-columns:1fr}}
+      .hub-card{background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:16px;display:flex;flex-direction:column;gap:12px}
+      .hub-card-hd{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap}
+      .hub-card-hd h3{margin:0;font-size:15px;font-weight:700;display:flex;align-items:center;gap:8px}
+      .hub-badge{font-size:11px;padding:2px 8px;border-radius:999px;background:var(--panel2);border:1px solid var(--line);color:var(--dim)}
+      .hub-actions{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+      .hub-btn{appearance:none;border:1px solid var(--line);background:var(--panel2);color:var(--fg);padding:6px 12px;border-radius:8px;font-size:12px;cursor:pointer;font-weight:500}
+      .hub-btn:hover{border-color:var(--accent);color:var(--accent)}
+      .hub-btn.primary{background:var(--accent);border-color:var(--accent);color:#fff}
+      .hub-btn.danger{color:#ef4444;border-color:rgba(239,68,68,.35)}
+      .hub-auth-box{background:var(--panel2);border:1px dashed var(--accent);border-radius:8px;padding:10px 12px;font-size:12px;line-height:1.6}
+      .hub-auth-box a{color:var(--accent);word-break:break-all;font-weight:600}
+      .hub-list{display:flex;flex-direction:column;gap:8px}
+      .hub-row{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:8px 10px;background:var(--panel2);border:1px solid var(--line);border-radius:8px;font-size:12px;flex-wrap:wrap}
+      .hub-input{width:100%;box-sizing:border-box;background:var(--panel2);color:var(--fg);border:1px solid var(--line);border-radius:8px;padding:8px 10px;font-size:12px;font-family:ui-monospace,monospace}
+      .hub-status{font-size:12px;color:var(--dim);min-height:18px}
+    </style>
+
+    <div style="display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;margin-bottom:6px">
+      <div>
+        <h2 style="margin:0;font-size:20px">多平台账号与统一签到</h2>
+        <div class="hub-status" id="hubGlobalStatus">所有平台已整合至统一网关：同一套 API Key，所有模型自动并入「模型」页与 /v1/models。</div>
+      </div>
+      <div class="hub-actions">
+        <button class="hub-btn" onclick="hubLoadPlatforms()">刷新全部状态</button>
+        <button class="hub-btn primary" onclick="hubCheckinAll()">一键全平台签到</button>
+      </div>
+    </div>
+
+    <div class="hub-grid">
+      <!-- 1. WorkBuddy / CodeBuddy -->
+      <div class="hub-card">
+        <div class="hub-card-hd">
+          <h3>WorkBuddy / CodeBuddy <span class="hub-badge">API: cn: / global:</span></h3>
+          <div class="hub-actions">
+            <button class="hub-btn primary" onclick="hubStartWbLogin('cn')">+ 国服登录</button>
+            <button class="hub-btn" onclick="hubStartWbLogin('global')">+ 国际版登录</button>
+            <button class="hub-btn" onclick="hubSingleCheckin('workbuddy')">签到</button>
+          </div>
+        </div>
+        <div id="hubWbAuthBox" class="hub-auth-box" style="display:none"></div>
+        <div id="hubWbList" class="hub-list"><div class="hub-status">加载中…</div></div>
+      </div>
+
+      <!-- 2. MiniMax Code -->
+      <div class="hub-card">
+        <div class="hub-card-hd">
+          <h3>MiniMax Code <span class="hub-badge">API: minimax:</span></h3>
+          <div class="hub-actions">
+            <button class="hub-btn primary" onclick="hubStartMmLogin('cn')">+ 国内版授权</button>
+            <button class="hub-btn" onclick="hubStartMmLogin('global')">+ 国际版授权</button>
+            <button class="hub-btn" onclick="hubRenewMm()">续期</button>
+            <button class="hub-btn" onclick="hubSingleCheckin('minimax')">签到</button>
+          </div>
+        </div>
+        <div id="hubMmAuthBox" class="hub-auth-box" style="display:none"></div>
+        <details style="font-size:12px;color:var(--dim)">
+          <summary style="cursor:pointer">手动导入 Access / Refresh Token（备用）</summary>
+          <div style="display:flex;flex-direction:column;gap:6px;margin-top:8px">
+            <input id="hubMmAccess" class="hub-input" placeholder="access_token（必填）">
+            <div style="display:flex;gap:8px">
+              <input id="hubMmRefresh" class="hub-input" placeholder="refresh_token（可选，用于自动续期）">
+              <button class="hub-btn primary" style="white-space:nowrap" onclick="hubAddMmManual()">导入</button>
+            </div>
+          </div>
+        </details>
+        <div id="hubMmList" class="hub-list"><div class="hub-status">加载中…</div></div>
+      </div>
+
+      <!-- 3. Trae -->
+      <div class="hub-card">
+        <div class="hub-card-hd">
+          <h3>Trae <span class="hub-badge">API: trae:</span></h3>
+          <div class="hub-actions">
+            <button class="hub-btn primary" onclick="hubStartTraeLogin()">+ OAuth 登录</button>
+            <button class="hub-btn" onclick="hubSingleCheckin('trae')">签到</button>
+          </div>
+        </div>
+        <div id="hubTraeAuthBox" class="hub-auth-box" style="display:none"></div>
+        <div style="display:flex;gap:8px">
+          <input id="hubTraeImportInput" class="hub-input" placeholder="远程 NAS：粘贴回调地址(127.0.0.1:17388/authorize?...) 或 JWT/refreshToken">
+          <button class="hub-btn primary" style="white-space:nowrap" onclick="hubImportTrae()">完成导入</button>
+        </div>
+        <div id="hubTraeList" class="hub-list"><div class="hub-status">加载中…</div></div>
+      </div>
+
+      <!-- 4. Google Gemini -->
+      <div class="hub-card">
+        <div class="hub-card-hd">
+          <h3>Google Gemini 官方 API <span class="hub-badge">API: gemini:</span></h3>
+          <div class="hub-actions">
+            <button class="hub-btn primary" onclick="hubSaveGemini()">保存配置</button>
+          </div>
+        </div>
+        <label style="font-size:12px;color:var(--dim)">API Keys（每行一个，支持多 Key 轮询）</label>
+        <textarea id="hubGeminiKeys" class="hub-input" rows="3" placeholder="AIzaSy..."></textarea>
+        <input id="hubGeminiProxy" class="hub-input" placeholder="可选出站代理（如 http://192.168.31.1:7890，留空直连）">
+        <div id="hubGeminiStatus" class="hub-status"></div>
+      </div>
+
+      <!-- 5. 豆包 Doubao -->
+      <div class="hub-card">
+        <div class="hub-card-hd">
+          <h3>豆包 Doubao <span class="hub-badge">每日签到</span></h3>
+          <div class="hub-actions">
+            <button class="hub-btn" onclick="hubSingleCheckin('doubao')">签到</button>
+          </div>
+        </div>
+        <div style="display:flex;gap:8px">
+          <input id="hubDoubaoCookie" class="hub-input" placeholder="粘贴包含 sessionid=... 的完整 Cookie 串">
+          <button class="hub-btn primary" style="white-space:nowrap" onclick="hubAddDoubao()">导入</button>
+        </div>
+        <div id="hubDoubaoList" class="hub-list"><div class="hub-status">加载中…</div></div>
+      </div>
+
+      <!-- 6. 华为云 CodeArts -->
+      <div class="hub-card">
+        <div class="hub-card-hd">
+          <h3>华为云 CodeArts 码道 <span class="hub-badge">每日签到</span></h3>
+          <div class="hub-actions">
+            <button class="hub-btn" onclick="hubSingleCheckin('codearts')">签到</button>
+          </div>
+        </div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          <input id="hubCodeartsLabel" class="hub-input" style="max-width:140px" placeholder="备注名（可选）">
+          <input id="hubCodeartsCookie" class="hub-input" style="flex:1" placeholder="粘贴 F12 请求头完整 Cookie">
+          <button class="hub-btn primary" style="white-space:nowrap" onclick="hubAddCodearts()">导入</button>
+        </div>
+        <div id="hubCodeartsList" class="hub-list"><div class="hub-status">加载中…</div></div>
       </div>
     </div>
   </div>
@@ -9007,7 +9144,7 @@ async function saveLimits(btn){
   }
 }
 
-const MAIN_TABS = ['gateway', 'accounts', 'analytics', 'logs', 'agents', 'settings', 'models', 'routing'];
+const MAIN_TABS = ['gateway', 'accounts', 'platforms', 'analytics', 'logs', 'agents', 'settings', 'models', 'routing'];
 
 /* ---- 页面区块导航（wb 同款全套移植）----
    导航项完全由页面内的 section 现场生成：标题取该 section 首个 h2 的文本
@@ -9348,6 +9485,7 @@ function switchMainTab(tab){
   try{ if(tab === 'agents') loadAgentsPage(false); }catch(e){ console.warn('agents failed:', e); }
   try{ if(tab === 'models'){ loadModels(); loadSettings(); } if(tab === 'routing') adminLoadRouting(); if(tab === 'gateway') adminRenderOverview(); }catch(e){ console.warn('admin page failed:',e); }
   try{ if(tab === 'settings') loadSettings(); }catch(e){ console.warn('settings failed:', e); }
+  try{ if(tab === 'platforms' && typeof hubLoadPlatforms === 'function') hubLoadPlatforms(); }catch(e){ console.warn('platforms failed:', e); }
   if(tab === 'logs'){
     startLogPolling();
     fetchNewLogs(true);
@@ -10370,5 +10508,379 @@ function renderStats(d){
 }
 </script>
 
+
+<script>
+(function(){
+  let _wbPollTimer = null, _mmPollTimer = null, _traePollTimer = null;
+
+  function _esc(s){
+    return String(s == null ? '' : s).replace(/[&<>"']/g, function(c){
+      return {'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c];
+    });
+  }
+
+  async function hubApi(url, opts){
+    opts = opts || {};
+    const h = Object.assign({'Content-Type': 'application/json'}, opts.headers || {});
+    if (typeof PANEL_TOKEN !== 'undefined' && PANEL_TOKEN) h['X-Panel-Token'] = PANEL_TOKEN;
+    const r = await fetch(url, Object.assign({}, opts, { headers: h }));
+    const txt = await r.text();
+    let data = {};
+    try { data = txt ? JSON.parse(txt) : {}; } catch(e){ data = { raw: txt }; }
+    if (!r.ok) throw new Error(data.error?.message || data.error || data.message || data.msg || ('HTTP ' + r.status));
+    return data;
+  }
+
+  function setStatus(msg){
+    const el = document.getElementById('hubGlobalStatus');
+    if (el) el.textContent = msg;
+  }
+
+  function renderAccounts(containerId, items, platform, errMsg){
+    const el = document.getElementById(containerId);
+    if (!el) return;
+    if (errMsg) {
+      el.innerHTML = '<div class="hub-status" style="color:#ef4444">读取异常：' + _esc(errMsg) + '</div>';
+      return;
+    }
+    if (!Array.isArray(items) || !items.length){
+      el.innerHTML = '<div class="hub-status">暂无账号，请先点击上方按钮登录或导入。</div>';
+      return;
+    }
+    el.innerHTML = items.map(function(a){
+      const id = a.uid || a.user_id || a.id || a.email || a.identity || '';
+      const label = a.email || a.nickname || a.label || a.name || a.identity || id;
+      const realm = a.realm || a.region || '';
+      const extra = [];
+      if (realm) extra.push(realm);
+      if (a.status) extra.push(a.status);
+      if (a.balance != null) extra.push('余额:' + a.balance);
+      if (a.credits != null) extra.push('积分:' + a.credits);
+      if (a.points != null) extra.push('积分:' + a.points);
+      if (a.checked_in_today || a.checkedInToday || a.checked_in) extra.push('今日已签');
+      if (a.expired || a.login_expired || a.needs_login) extra.push('需重登');
+      let delBtn = '';
+      if (platform === 'workbuddy' && a.uid) {
+        delBtn = '<button class="hub-btn danger" onclick="hubRemoveAccount(\'workbuddy\',\'' + _esc(a.uid) + '\')">移除</button>';
+      } else if (platform === 'trae' && (a.user_id || id)) {
+        delBtn = '<button class="hub-btn danger" onclick="hubRemoveAccount(\'trae\',\'' + _esc(a.user_id || id) + '\')">移除</button>';
+      } else if ((platform === 'minimax' || platform === 'doubao' || platform === 'codearts') && id) {
+        delBtn = '<button class="hub-btn danger" onclick="hubRemoveAccount(\'' + platform + '\',\'' + _esc(id) + '\')">移除</button>';
+      }
+      const errLine = a.error ? ('<div style="width:100%;color:#ef4444;font-size:11px">' + _esc(a.error) + '</div>') : '';
+      return '<div class="hub-row"><div><b>' + _esc(label) + '</b>' +
+        (extra.length ? ' <span class="hub-badge">' + _esc(extra.join(' · ')) + '</span>' : '') +
+        '</div><div class="hub-actions">' + delBtn + '</div>' + errLine + '</div>';
+    }).join('');
+  }
+
+  function extractPlatformErr(entry){
+    if (!entry) return '无响应';
+    if (entry.status && entry.status !== 200) {
+      const d = entry.data || {};
+      return d.error || d.message || ('HTTP ' + entry.status);
+    }
+    return '';
+  }
+
+  window.hubLoadPlatforms = async function(){
+    setStatus('正在加载全部多平台状态…');
+    try {
+      const res = await hubApi('/hub/platforms/summary');
+      const p = res.platforms || {};
+
+      const wbData = (p.workbuddy && p.workbuddy.data) || {};
+      renderAccounts('hubWbList', wbData.accounts || [], 'workbuddy', extractPlatformErr(p.workbuddy));
+
+      const mmData = (p.minimax && p.minimax.data) || {};
+      renderAccounts('hubMmList', mmData.accounts || (Array.isArray(mmData) ? mmData : []), 'minimax', extractPlatformErr(p.minimax));
+
+      const trData = (p.trae && p.trae.data) || {};
+      renderAccounts('hubTraeList', trData.accounts || (Array.isArray(trData) ? trData : []), 'trae', extractPlatformErr(p.trae));
+
+      const dbData = (p.doubao && p.doubao.data) || {};
+      renderAccounts('hubDoubaoList', dbData.accounts || (Array.isArray(dbData) ? dbData : []), 'doubao', extractPlatformErr(p.doubao));
+
+      const caData = (p.codearts && p.codearts.data) || {};
+      renderAccounts('hubCodeartsList', caData.accounts || (Array.isArray(caData) ? caData : []), 'codearts', extractPlatformErr(p.codearts));
+
+      const gem = (p.gemini && p.gemini.data) || {};
+      const grp = (gem.groups && gem.groups[0]) || {};
+      const kEl = document.getElementById('hubGeminiKeys');
+      const pEl = document.getElementById('hubGeminiProxy');
+      if (kEl) kEl.value = Array.isArray(grp.keys) ? grp.keys.join('\n') : '';
+      if (pEl) pEl.value = grp.proxy_url || '';
+      const gs = document.getElementById('hubGeminiStatus');
+      if (gs) gs.textContent = (grp.keys && grp.keys.length) ? ('已配置 ' + grp.keys.length + ' 个 Key（已启用）') : '未配置 Gemini Key';
+
+      setStatus('已同步全部多平台状态 · 当前扩展模型数：' + (res.wb_models_count || 0) + '（已自动并入「模型」页与 /v1/models）');
+    } catch (e) {
+      setStatus('加载失败：' + e.message);
+    }
+  };
+
+  window.hubCheckinAll = async function(){
+    setStatus('正在执行全平台签到（WorkBuddy / MiniMax / Trae / 豆包 / 华为云）…');
+    try {
+      const res = await hubApi('/hub/platforms/checkin_all', { method: 'POST', body: '{}' });
+      const parts = Object.entries(res.results || {}).map(function(kv){
+        const d = (kv[1] && kv[1].data) || {};
+        const note = d.msg || d.message || (kv[1].status === 200 ? 'OK' : ('HTTP ' + kv[1].status));
+        return kv[0] + ': ' + note;
+      });
+      setStatus('全平台签到完成 → ' + parts.join(' | '));
+      hubLoadPlatforms();
+    } catch (e) {
+      setStatus('全平台签到失败：' + e.message);
+    }
+  };
+
+  window.hubSingleCheckin = async function(platform){
+    const map = {
+      workbuddy: '/hub/wb/checkin_all',
+      minimax: '/hub/wb/ide/minimax/checkin',
+      trae: '/hub/wb/trae/checkin',
+      doubao: '/hub/wb/ide/doubao/checkin',
+      codearts: '/hub/wb/ide/codearts/checkin',
+    };
+    setStatus('正在执行 ' + platform + ' 签到…');
+    try {
+      const d = await hubApi(map[platform], { method: 'POST', body: '{}' });
+      if (d.ok === false) {
+        setStatus(platform + ' 签到失败：' + (d.error || d.message || d.msg || '未知错误'));
+        return;
+      }
+      let summary = d.msg || d.message || '';
+      if (!summary && Array.isArray(d.results) && d.results.length) {
+        summary = d.results.map(function(x){ return (x.label || x.name || x.id || '') + ':' + (x.msg || x.message || x.phase || x.status || ''); }).join('；');
+      }
+      setStatus(platform + ' 签到结果：' + (summary || '已执行完成'));
+      hubLoadPlatforms();
+    } catch (e) {
+      setStatus(platform + ' 签到失败：' + e.message);
+    }
+  };
+
+  window.hubRemoveAccount = async function(platform, id){
+    if (!confirm('确认移除账号 ' + id + ' ？')) return;
+    try {
+      if (platform === 'workbuddy') {
+        await hubApi('/hub/wb/accounts/' + encodeURIComponent(id) + '/remove', { method: 'POST', body: '{}' });
+      } else if (platform === 'minimax') {
+        await hubApi('/hub/wb/ide/minimax/remove', { method: 'POST', body: JSON.stringify({ id: id }) });
+      } else if (platform === 'trae') {
+        await hubApi('/hub/trae/remove', { method: 'POST', body: JSON.stringify({ user_id: id }) });
+      } else if (platform === 'doubao') {
+        await hubApi('/hub/wb/ide/doubao/remove', { method: 'POST', body: JSON.stringify({ id: id }) });
+      } else if (platform === 'codearts') {
+        await hubApi('/hub/wb/ide/codearts/remove', { method: 'POST', body: JSON.stringify({ id: id }) });
+      }
+      setStatus('已移除账号 ' + id);
+      hubLoadPlatforms();
+    } catch (e) {
+      setStatus('移除失败：' + e.message);
+    }
+  };
+
+  window.hubStartWbLogin = async function(realm){
+    if (_wbPollTimer) clearTimeout(_wbPollTimer);
+    const box = document.getElementById('hubWbAuthBox');
+    box.style.display = 'block';
+    box.textContent = '正在获取 WorkBuddy (' + realm + ') 授权链接…';
+    try {
+      const d = await hubApi('/hub/wb/login/start', { method: 'POST', body: JSON.stringify({ realm: realm }) });
+      const url = d.authUrl || d.auth_url || d.url || '';
+      const state = d.state || '';
+      box.innerHTML = '请在浏览器打开授权链接完成登录：<br><a href="' + _esc(url) + '" target="_blank" rel="noopener">' + _esc(url) + '</a><br><span id="hubWbPollTxt">等待授权完成…</span>';
+      async function poll(){
+        try {
+          const r = await hubApi('/hub/wb/login/poll?state=' + encodeURIComponent(state));
+          if (r.done) {
+            box.innerHTML = r.ok === false ? ('登录失败：' + _esc(r.error || r.message || '未知错误')) : '✅ 登录成功，账号已加入统一网关！';
+            hubLoadPlatforms();
+            return;
+          }
+          const pt = document.getElementById('hubWbPollTxt');
+          if (pt && r.message) pt.textContent = '等待授权完成（' + r.message + '）…';
+          _wbPollTimer = setTimeout(poll, 3000);
+        } catch (err) {
+          box.textContent = '轮询出错：' + err.message;
+        }
+      }
+      _wbPollTimer = setTimeout(poll, 3000);
+    } catch (e) {
+      box.textContent = '发起登录失败：' + e.message;
+    }
+  };
+
+  window.hubStartMmLogin = async function(region){
+    if (_mmPollTimer) clearTimeout(_mmPollTimer);
+    const box = document.getElementById('hubMmAuthBox');
+    box.style.display = 'block';
+    box.textContent = '正在获取 MiniMax (' + region + ') 授权码…';
+    try {
+      const d = await hubApi('/hub/wb/ide/minimax/login/start', { method: 'POST', body: JSON.stringify({ region: region }) });
+      const url = d.verification_uri_complete || d.verification_uri || d.url || '';
+      const code = d.user_code || '';
+      const state = d.state || '';
+      let waitMs = Math.max(3, Number(d.interval || 5)) * 1000;
+      box.innerHTML = (code ? ('授权码：<b>' + _esc(code) + '</b><br>') : '') +
+        '授权链接：<a href="' + _esc(url) + '" target="_blank" rel="noopener">' + _esc(url) + '</a><br><span id="hubMmPollTxt">等待授权完成（请勿关闭此页）…</span>';
+      async function poll(){
+        try {
+          const r = await hubApi('/hub/wb/ide/minimax/login/poll?state=' + encodeURIComponent(state));
+          if (r.fatal) {
+            box.innerHTML = '❌ 授权终止：' + _esc(r.error || r.message || '已拒绝或已过期，请重新发起');
+            return;
+          }
+          if (r.done) {
+            box.innerHTML = r.ok === false ? ('授权失败：' + _esc(r.error || r.message || '')) : ('✅ ' + _esc(r.msg || 'MiniMax 授权成功！') + (r.checkin ? (' · ' + _esc(r.checkin)) : ''));
+            hubLoadPlatforms();
+            return;
+          }
+          if (r.interval) waitMs = Math.max(3, Number(r.interval)) * 1000;
+          const pt = document.getElementById('hubMmPollTxt');
+          if (pt && r.message) pt.textContent = '等待授权（' + r.message + '）…';
+          _mmPollTimer = setTimeout(poll, waitMs);
+        } catch (err) {
+          box.textContent = '轮询出错：' + err.message;
+        }
+      }
+      _mmPollTimer = setTimeout(poll, waitMs);
+    } catch (e) {
+      box.textContent = '发起授权失败：' + e.message;
+    }
+  };
+
+  window.hubAddMmManual = async function(){
+    const at = (document.getElementById('hubMmAccess').value || '').trim();
+    const rt = (document.getElementById('hubMmRefresh').value || '').trim();
+    if (!at) return setStatus('请填写 MiniMax access_token');
+    try {
+      const d = await hubApi('/hub/wb/ide/minimax/add_manual', { method: 'POST', body: JSON.stringify({ access_token: at, refresh_token: rt }) });
+      if (d.ok === false) return setStatus('MiniMax 导入失败：' + (d.error || d.message || '未知错误'));
+      document.getElementById('hubMmAccess').value = '';
+      document.getElementById('hubMmRefresh').value = '';
+      setStatus('✅ ' + (d.msg || 'MiniMax 账号导入成功'));
+      hubLoadPlatforms();
+    } catch (e) {
+      setStatus('MiniMax 导入失败：' + e.message);
+    }
+  };
+
+  window.hubRenewMm = async function(){
+    setStatus('正在强制续期全部 MiniMax 账号…');
+    try {
+      const d = await hubApi('/hub/wb/ide/minimax/renew', { method: 'POST', body: JSON.stringify({ force: true }) });
+      setStatus(d.ok ? '✅ MiniMax 凭证续期完成' : 'MiniMax 部分账号续期失败，请刷新查看');
+      hubLoadPlatforms();
+    } catch (e) {
+      setStatus('MiniMax 续期失败：' + e.message);
+    }
+  };
+
+  window.hubStartTraeLogin = async function(){
+    if (_traePollTimer) clearTimeout(_traePollTimer);
+    const box = document.getElementById('hubTraeAuthBox');
+    box.style.display = 'block';
+    box.textContent = '正在获取 Trae 授权链接…';
+    try {
+      const d = await hubApi('/hub/wb/trae/login/start', { method: 'POST', body: '{}' });
+      const url = d.url || d.auth_url || '';
+      box.innerHTML = '请打开链接完成 Trae 登录：<br><a href="' + _esc(url) + '" target="_blank" rel="noopener">' + _esc(url) + '</a><br>' +
+        '<span style="color:var(--dim)">提示：如果在 NAS 远程访问，授权后浏览器跳转到 <code>127.0.0.1:17388/authorize?...</code> 无法打开属于正常现象，直接复制地址栏整串 URL 粘贴到下方输入框点「完成导入」即可。</span>';
+      async function poll(){
+        try {
+          const r = await hubApi('/hub/wb/trae/login/poll');
+          if (r.expired) {
+            box.innerHTML = '⚠️ Trae 登录会话已超时，请重新点击「+ OAuth 登录」';
+            return;
+          }
+          if (r.done) {
+            box.innerHTML = r.ok === false ? ('登录失败：' + _esc(r.message || r.error || '')) : ('✅ ' + _esc(r.message || 'Trae 登录成功！'));
+            hubLoadPlatforms();
+            return;
+          }
+          _traePollTimer = setTimeout(poll, 2500);
+        } catch (err) {
+          box.textContent = '轮询出错：' + err.message;
+        }
+      }
+      _traePollTimer = setTimeout(poll, 2500);
+    } catch (e) {
+      box.textContent = '发起 Trae 登录失败：' + e.message;
+    }
+  };
+
+  window.hubImportTrae = async function(){
+    const inp = (document.getElementById('hubTraeImportInput').value || '').trim();
+    if (!inp) return setStatus('请先粘贴 Trae 回调 URL 或 refreshToken / JWT');
+    setStatus('正在导入 Trae 凭证…');
+    try {
+      const d = await hubApi('/hub/trae/import', { method: 'POST', body: JSON.stringify({ input: inp }) });
+      if (d.ok === false) return setStatus('Trae 导入失败：' + (d.error || d.message || '未知错误'));
+      document.getElementById('hubTraeImportInput').value = '';
+      setStatus('✅ ' + (d.message || 'Trae 账号导入成功'));
+      hubLoadPlatforms();
+    } catch (e) {
+      setStatus('Trae 导入失败：' + e.message);
+    }
+  };
+
+  window.hubAddDoubao = async function(){
+    const cookie = (document.getElementById('hubDoubaoCookie').value || '').trim();
+    if (!cookie) return setStatus('请先粘贴豆包 Cookie');
+    try {
+      const d = await hubApi('/hub/wb/ide/doubao/add_cookie', { method: 'POST', body: JSON.stringify({ cookie: cookie }) });
+      if (d.ok === false) return setStatus('豆包导入失败：' + (d.error || d.message || '未知错误'));
+      document.getElementById('hubDoubaoCookie').value = '';
+      setStatus('✅ ' + (d.msg || '豆包账号导入成功'));
+      hubLoadPlatforms();
+    } catch (e) {
+      setStatus('豆包导入失败：' + e.message);
+    }
+  };
+
+  window.hubAddCodearts = async function(){
+    const cookie = (document.getElementById('hubCodeartsCookie').value || '').trim();
+    const label = (document.getElementById('hubCodeartsLabel').value || '').trim();
+    if (!cookie) return setStatus('请先粘贴华为云 CodeArts Cookie');
+    setStatus('正在验通华为云 CodeArts Cookie…');
+    try {
+      const d = await hubApi('/hub/wb/ide/codearts/import_cookie', { method: 'POST', body: JSON.stringify({ cookie: cookie, label: label }) });
+      if (d.ok === false) {
+        setStatus('❌ 华为云 Cookie 验通失败：' + (d.message || d.error || '请确认复制自 F12 → Network → /chat/ 请求头'));
+        return;
+      }
+      document.getElementById('hubCodeartsCookie').value = '';
+      setStatus('✅ ' + (d.message || '华为云 CodeArts 账号导入成功'));
+      hubLoadPlatforms();
+    } catch (e) {
+      setStatus('华为云导入失败：' + e.message);
+    }
+  };
+
+  window.hubSaveGemini = async function(){
+    const keys = (document.getElementById('hubGeminiKeys').value || '').trim();
+    const proxy_url = (document.getElementById('hubGeminiProxy').value || '').trim();
+    const gs = document.getElementById('hubGeminiStatus');
+    if (gs) gs.textContent = '正在保存并热重载 Gemini 模型通道…';
+    try {
+      const r = await hubApi('/hub/gemini/keys', { method: 'POST', body: JSON.stringify({ enabled: true, keys: keys, proxy_url: proxy_url }) });
+      const n = ((r.config && r.config.groups && r.config.groups[0] && r.config.groups[0].keys) || []).length;
+      const gCnt = r.gemini_models_count || 0;
+      const tip = r.reloaded
+        ? ('✅ 已保存 ' + n + ' 个 Key 并热生效（当前发现 ' + gCnt + ' 个 gemini: 模型）')
+        : ('✅ 已保存 ' + n + ' 个 Key（若未自动加载请重启容器）');
+      if (gs) gs.textContent = tip;
+      setStatus(tip);
+      hubLoadPlatforms();
+    } catch (e) {
+      if (gs) gs.textContent = '❌ 保存失败：' + e.message;
+      setStatus('Gemini 保存失败：' + e.message);
+    }
+  };
+})();
+</script>
 </body>
 </html>

@@ -507,7 +507,7 @@ func doubaoRunInBrowser(cookies map[string]string, doClick bool, baseDir string)
 	// 启动 → 等 Chrome 真正绑定调试端口」这一小段，之后的流程各会话完全并行。
 	doubaoPortMu.Lock()
 	cmd := exec.Command(chrome,
-		"--headless=new", "--disable-gpu", "--no-first-run", "--no-default-browser-check",
+		"--headless=new", "--no-sandbox", "--disable-dev-shm-usage", "--disable-gpu", "--no-first-run", "--no-default-browser-check",
 		"--disable-extensions", "--window-size=1280,900",
 		// 不传 --no-proxy-server：让无头浏览器走和用户日常浏览器相同的网络路径
 		// （系统代理 / 分流规则）。豆包能不能打开，以真实页面为准，不靠外部探测猜。

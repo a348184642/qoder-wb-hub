@@ -121,8 +121,20 @@ func LoadCredentials() (Credentials, error) {
 		}
 		lastErr = fmt.Errorf("%s: records 里没有 accessToken", p)
 	}
+	if pool, perr := LoadPool(); perr == nil && pool != nil {
+		for _, a := range pool.Accounts {
+			if a == nil || strings.TrimSpace(a.AccessToken) == "" {
+				continue
+			}
+			c := Credentials{AccessToken: a.AccessToken, RefreshToken: a.RefreshToken, Source: PoolPath()}
+			if a.ExpiresAtMs > 0 {
+				c.ExpiresAt = time.UnixMilli(a.ExpiresAtMs)
+			}
+			return c, nil
+		}
+	}
 	if lastErr == nil {
-		lastErr = fmt.Errorf("找不到 MiniMax Code 登录态（%s 下没有 auth.json）", "~/.minimax/auth")
+		lastErr = fmt.Errorf("找不到 MiniMax Code 登录态（%s 下没有 auth.json，且号池为空）", "~/.minimax/auth")
 	}
 	return Credentials{}, lastErr
 }

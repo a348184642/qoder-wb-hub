@@ -11970,12 +11970,17 @@ class Handler(BaseHTTPRequestHandler):
 
     # ---- web panel access ----
     def _panel_token(self):
-        """Session token from the X-Panel-Token header.
-
-        Deliberately header-only: a token in the query string leaks through
-        browser history, the Referer header and any reverse-proxy access log.
-        """
-        return (self.headers.get("X-Panel-Token") or "").strip()
+        """Session token from X-Panel-Token header or HttpOnly session cookie."""
+        tok = (self.headers.get("X-Panel-Token") or "").strip()
+        if tok:
+            return tok
+        raw_cookie = self.headers.get("Cookie") or ""
+        if "qoder_panel_session=" in raw_cookie:
+            for part in raw_cookie.split(";"):
+                k, sep, v = part.strip().partition("=")
+                if sep and k == "qoder_panel_session":
+                    return v.strip().strip('"')
+        return ""
 
     def _panel_ok(self):
         token = self._panel_token()
@@ -12046,19 +12051,11 @@ class Handler(BaseHTTPRequestHandler):
         parsed = urlparse(self.path)
         path = parsed.path
         query = parse_qs(parsed.query)
-        if wb_bridge.is_wb_panel_path(path):
+        if path.startswith("/hub/"):
             if not self._panel_ok():
-                if path.startswith("/panel/api/"):
-                    return self._error(401, "panel password required",
-                                       "invalid_request_error")
-                self.send_response(302)
-                self.send_header("Location", "/")
-                self.end_headers()
-                return
-            return wb_bridge.proxy_http(
-                self, "GET", self.path,
-                inject_panel_banner=(path in ("/panel", "/panel/")),
-            )
+                return self._error(401, "panel password required",
+                                   "invalid_request_error")
+            return wb_bridge.handle_hub_api(self, "GET", self.path)
         if self._is_panel_route(path) and not self._panel_ok():
             return self._error(401, "panel password required",
                                "invalid_request_error")
@@ -13118,9 +13115,13 @@ class Handler(BaseHTTPRequestHandler):
                                    "invalid_request_error")
             with _login_lock:
                 _login_attempts.pop(client_ip, None)
-            return self._json(200, {"ok": True, "token": PANEL.create(binding),
+            tok = PANEL.create(binding)
+            return self._json(200, {"ok": True, "token": tok,
                                     "using_default_password": False},
-                              extra_headers={"Cache-Control": "no-store"})
+                              extra_headers={
+                                  "Cache-Control": "no-store",
+                                  "Set-Cookie": f"qoder_panel_session={tok}; Path=/; HttpOnly; SameSite=Lax",
+                              })
         if path == "/panel/logout":
             # issue #131-5：先认证再吊销。revoke_all() 会换签名密钥，等于把
             # **所有**已登录浏览器踢下线；此前它在 _panel_ok() 之前执行，任
@@ -13133,7 +13134,9 @@ class Handler(BaseHTTPRequestHandler):
             # 直接换密钥：本 token 与其它浏览器的会话一起作废。本地单人面板无感，
             # 多人/局域网场景反而更安全。
             PANEL.revoke_all()
-            return self._json(200, {"ok": True})
+            return self._json(200, {"ok": True}, extra_headers={
+                "Set-Cookie": "qoder_panel_session=; Path=/; Max-Age=0; HttpOnly; SameSite=Lax",
+            })
         # 之后所有路由都要面板会话
         if not self._panel_ok():
             return self._error(401, "panel password required",
@@ -15044,24 +15047,24 @@ class Handler(BaseHTTPRequestHandler):
             # Idempotent; a disconnected downstream socket cannot be repaired.
             self._sse_end()
 
-    def _proxy_wb_panel_method(self, method):
+    def _handle_hub_write(self, method):
         path = self.path.split("?")[0]
-        if not wb_bridge.is_wb_panel_path(path):
+        if not path.startswith("/hub/"):
             return self._error(405, f"Method {method} not allowed", "invalid_request_error")
         if not self._panel_ok():
             return self._error(401, "panel password required", "invalid_request_error")
         length = int(self.headers.get("Content-Length") or "0")
         raw = self.rfile.read(length) if length > 0 else b""
-        return wb_bridge.proxy_http(self, method, self.path, body_bytes=raw)
+        return wb_bridge.handle_hub_api(self, method, self.path, raw_body=raw)
 
     def do_PUT(self):
-        return self._proxy_wb_panel_method("PUT")
+        return self._handle_hub_write("PUT")
 
     def do_DELETE(self):
-        return self._proxy_wb_panel_method("DELETE")
+        return self._handle_hub_write("DELETE")
 
     def do_PATCH(self):
-        return self._proxy_wb_panel_method("PATCH")
+        return self._handle_hub_write("PATCH")
 
     def _do_POST(self):
         # #26：同 do_GET —— 每次请求入口清空，避免 keep-alive 复用实例时把上一次
@@ -15075,8 +15078,8 @@ class Handler(BaseHTTPRequestHandler):
         except Exception:
             pass
         path = self.path.split("?")[0]
-        if wb_bridge.is_wb_panel_path(path):
-            return self._proxy_wb_panel_method("POST")
+        if path.startswith("/hub/"):
+            return self._handle_hub_write("POST")
         if path.startswith("/admin/"):
             if not self._panel_ok():
                 return self._error(401, "panel password required", "invalid_request_error")

@@ -22,6 +22,8 @@ WB_BIN = os.environ.get("WB_BIN", "/app/bin/wb2api")
 WB_CONFIG_PATH = os.environ.get("WB_CONFIG_PATH", "/app/wb_data/config.json")
 WB_AUTH_DIR = os.environ.get("WB_AUTH_DIR", "/app/wb_auths")
 WB_STATE_FILE = os.environ.get("WB_STATE_FILE", "/app/wb_data/state.json")
+WB_TRAE_DATA_DIR = os.environ.get("WB_TRAE_DATA_DIR", "/app/wb_data/trae")
+WB_PID_FILE = os.environ.get("WB_PID_FILE", "/tmp/wb2api.pid")
 WB_LISTEN = os.environ.get("WB_LISTEN", "127.0.0.1:7863")
 WB_ENABLED = os.environ.get("WB_ENABLED", "1").strip().lower() not in ("0", "false", "no", "off")
 
@@ -55,6 +57,25 @@ def ensure_wb_config() -> str:
     if not cfg.get("state_file"):
         cfg["state_file"] = WB_STATE_FILE
         changed = True
+
+    trae_cfg = cfg.get("trae")
+    if not isinstance(trae_cfg, dict):
+        trae_cfg = {}
+    if not trae_cfg.get("data_dir"):
+        default_trae = os.environ.get("WB_TRAE_DATA_DIR") or os.path.join(os.path.dirname(WB_CONFIG_PATH), "trae")
+        trae_cfg["data_dir"] = default_trae
+        changed = True
+    if "enabled" not in trae_cfg:
+        trae_cfg["enabled"] = True
+        changed = True
+    if not isinstance(trae_cfg.get("chat"), dict):
+        trae_cfg["chat"] = {"enabled": True}
+        changed = True
+    elif "enabled" not in trae_cfg["chat"]:
+        trae_cfg["chat"]["enabled"] = True
+        changed = True
+    cfg["trae"] = trae_cfg
+    os.makedirs(os.path.join(trae_cfg["data_dir"], "data"), exist_ok=True)
 
     sched = cfg.get("schedule")
     if not isinstance(sched, dict):
@@ -115,12 +136,22 @@ def _supervise_wb():
             [WB_BIN, "-config", WB_CONFIG_PATH],
             cwd="/app",
         )
+        try:
+            with open(WB_PID_FILE, "w", encoding="utf-8") as pf:
+                pf.write(str(_WB_PROC.pid))
+        except Exception:
+            pass
         rc = _WB_PROC.wait()
         if _STOP.is_set():
             break
-        print(f"[hub_launcher] wb2api exited (code={rc}), restarting in {backoff:.0f}s...", flush=True)
-        _STOP.wait(backoff)
-        backoff = min(backoff * 2, 15.0)
+        # Clean SIGTERM (-15 / 143) is used for hot-reload (e.g. Gemini keys update).
+        delay = 0.4 if rc in (0, -15, 143) else backoff
+        if rc in (0, -15, 143):
+            backoff = 1.0
+        print(f"[hub_launcher] wb2api exited (code={rc}), restarting in {delay:.1f}s...", flush=True)
+        _STOP.wait(delay)
+        if rc not in (0, -15, 143):
+            backoff = min(backoff * 2, 15.0)
 
 
 def _shutdown(signum, _frame):
@@ -145,6 +176,8 @@ def main():
         env["WB_INTERNAL_KEY"] = wb_key
         env["WB_INTERNAL_URL"] = f"http://{WB_LISTEN}"
         env["WB_CONFIG_PATH"] = WB_CONFIG_PATH
+        env["WB_TRAE_DATA_DIR"] = WB_TRAE_DATA_DIR
+        env["WB_PID_FILE"] = WB_PID_FILE
         t = threading.Thread(target=_supervise_wb, daemon=True)
         t.start()
         if _wait_wb_ready(12.0):

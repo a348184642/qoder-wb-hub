@@ -56,7 +56,16 @@ var traeBrowserSession struct {
 
 // findChrome 找系统浏览器（优先 Chrome，回落 Edge）。
 func findChrome() (string, error) {
+	if env := strings.TrimSpace(os.Getenv("CHROME_PATH")); env != "" {
+		if _, err := os.Stat(env); err == nil {
+			return env, nil
+		}
+	}
 	cands := []string{
+		`/usr/bin/chromium-browser`,
+		`/usr/bin/chromium`,
+		`/usr/bin/google-chrome`,
+		`/usr/bin/google-chrome-stable`,
 		`C:\Program Files\Google\Chrome\Application\chrome.exe`,
 		`C:\Program Files (x86)\Google\Chrome\Application\chrome.exe`,
 		`C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe`,
@@ -67,7 +76,12 @@ func findChrome() (string, error) {
 			return p, nil
 		}
 	}
-	return "", fmt.Errorf("未找到 Chrome / Edge，请先安装其中之一")
+	for _, name := range []string{"chromium-browser", "chromium", "google-chrome"} {
+		if lp, err := exec.LookPath(name); err == nil && lp != "" {
+			return lp, nil
+		}
+	}
+	return "", fmt.Errorf("未找到 Chrome / Chromium / Edge，请先安装其中之一")
 }
 
 func freePort(ports []int) (int, error) {

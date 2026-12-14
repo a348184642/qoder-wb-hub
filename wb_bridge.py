@@ -7,21 +7,27 @@ Responsibilities:
    (cn:, global:, trae:, minimax:, gemini:, etc.) to 127.0.0.1:7863 with full SSE streaming.
 3. Translate Anthropic /v1/messages requests for wb2api models to OpenAI Chat Completions
    and stream/return Anthropic-compatible responses.
-4. Reverse-proxy wb2api's management panel (/panel/*) behind qoder-proxy's panel password
-   authentication, injecting a helpful Qoder redirect banner for Docker/NAS users.
+4. Provide native /hub/* JSON APIs so qoder-proxy's own dashboard.html natively manages
+   WorkBuddy, MiniMax, Trae, Doubao, CodeArts, and Gemini login, accounts, and check-ins
+   in one unified UI (no separate external panel needed).
 """
 
+from concurrent.futures import ThreadPoolExecutor
 import http.client
 import json
 import os
+import signal
 import threading
 import time
 import uuid
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlencode, urlparse
 
 WB_ENABLED = os.environ.get("WB_ENABLED", "1").strip().lower() not in ("0", "false", "no", "off")
 WB_BASE_URL = os.environ.get("WB_INTERNAL_URL", "http://127.0.0.1:7863").rstrip("/")
 WB_CONFIG_PATH = os.environ.get("WB_CONFIG_PATH", "/app/wb_data/config.json")
+WB_GEMINI_PATH = os.environ.get("WB_GEMINI_PATH", "/app/wb_data/gemini_api_keys.json")
+WB_TRAE_DATA_DIR = os.environ.get("WB_TRAE_DATA_DIR", "/app/wb_data/trae")
+WB_PID_FILE = os.environ.get("WB_PID_FILE", "/tmp/wb2api.pid")
 
 # Known wb2api model prefixes; dynamic /v1/models cache supplements these.
 WB_MODEL_PREFIXES = (
@@ -34,7 +40,6 @@ WB_MODEL_PREFIXES = (
     "codearts:",
 )
 
-# Routes under /panel/* owned by qoder_proxy.py itself (must NOT be proxied to wb2api).
 QODER_OWNED_PANEL_PATHS = frozenset({
     "/panel/status",
     "/panel/login",
@@ -45,31 +50,6 @@ QODER_OWNED_PANEL_PATHS = frozenset({
 _MODELS_LOCK = threading.Lock()
 _MODELS_CACHE = {"at": 0.0, "data": [], "ids": set()}
 _MODELS_TTL = 30.0
-
-_QODER_BANNER_INJECT = b"""
-<script>
-(function(){
-  function injectQoderHubNotice(){
-    var targets = [document.getElementById('addTabQoder'), document.getElementById('qoderState')];
-    targets.forEach(function(el){
-      if (!el || el.querySelector('.qoder-hub-notice')) return;
-      var box = document.createElement('div');
-      box.className = 'qoder-hub-notice';
-      box.style.cssText = 'margin:8px 0 12px;padding:10px 14px;border-radius:8px;border:1px solid #3b82f6;background:rgba(59,130,246,0.12);font-size:13px;line-height:1.6;';
-      box.innerHTML = '<b>Qoder \u5df2\u7531\u4e3b\u67a2\u7ebd\u539f\u751f\u63a5\u7ba1\uff1a</b>Docker/NAS \u73af\u5883\u65e0\u9700\u5728\u6b64\u767b\u5f55 Qoder \u684c\u9762\u7aef\uff0c\u8bf7\u76f4\u63a5\u524d\u5f80 <a href="/" target="_top" style="color:#60a5fa;text-decoration:underline;font-weight:600;">Qoder \u4e3b\u770b\u677f\uff08OAuth \u514d\u5ba2\u6237\u7aef\u767b\u5f55 + COSY API + \u6bcf\u65e5\u7b7e\u5230\uff09</a> \u7ba1\u7406\u3002';
-      el.prepend(box);
-    });
-  }
-  if (document.readyState === 'loading') {
-    document.addEventListener('DOMContentLoaded', injectQoderHubNotice);
-  } else {
-    injectQoderHubNotice();
-  }
-  new MutationObserver(injectQoderHubNotice).observe(document.documentElement, {childList: true, subtree: true});
-})();
-</script>
-</body>
-"""
 
 
 def get_wb_api_key() -> str:
@@ -101,6 +81,40 @@ def _open_wb_conn(timeout: float = 120.0):
     return http.client.HTTPConnection(host, port, timeout=timeout)
 
 
+def wb_json_request(method: str, path: str, body=None, timeout: float = 15.0):
+    """Internal JSON helper to call embedded wb2api endpoints."""
+    if not WB_ENABLED:
+        return 503, {"error": "wb2api backend is disabled"}
+    headers = {"Accept": "application/json"}
+    wb_key = get_wb_api_key()
+    if wb_key:
+        headers["Authorization"] = f"Bearer {wb_key}"
+    raw_body = None
+    if body is not None:
+        raw_body = json.dumps(body, ensure_ascii=False).encode("utf-8")
+        headers["Content-Type"] = "application/json"
+        headers["Content-Length"] = str(len(raw_body))
+    conn = None
+    try:
+        conn = _open_wb_conn(timeout=timeout)
+        conn.request(method, path, body=raw_body, headers=headers)
+        resp = conn.getresponse()
+        raw = resp.read()
+        try:
+            data = json.loads(raw.decode("utf-8", errors="replace")) if raw else {}
+        except Exception:
+            data = {"raw": raw.decode("utf-8", errors="replace")}
+        return resp.status, data
+    except Exception as exc:
+        return 502, {"error": f"wb2api unreachable: {exc}"}
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
 def fetch_wb_models(force: bool = False):
     """Fetch and cache /v1/models from embedded wb2api."""
     if not WB_ENABLED:
@@ -110,47 +124,29 @@ def fetch_wb_models(force: bool = False):
         if not force and (now - _MODELS_CACHE["at"] < _MODELS_TTL):
             return list(_MODELS_CACHE["data"])
 
-    headers = {"Accept": "application/json"}
-    wb_key = get_wb_api_key()
-    if wb_key:
-        headers["Authorization"] = f"Bearer {wb_key}"
-
-    conn = None
-    try:
-        conn = _open_wb_conn(timeout=4.0)
-        conn.request("GET", "/v1/models", headers=headers)
-        resp = conn.getresponse()
-        raw = resp.read()
-        if resp.status != 200:
-            return []
-        payload = json.loads(raw.decode("utf-8", errors="replace"))
-        items = payload.get("data") or []
-        clean = []
-        ids = set()
-        for item in items:
-            if not isinstance(item, dict) or not item.get("id"):
-                continue
-            mid = str(item["id"])
-            entry = dict(item)
-            entry.setdefault("object", "model")
-            entry.setdefault("owned_by", "wb2api")
-            entry["hub_backend"] = "wb2api"
-            clean.append(entry)
-            ids.add(mid)
-        with _MODELS_LOCK:
-            _MODELS_CACHE["at"] = time.time()
-            _MODELS_CACHE["data"] = clean
-            _MODELS_CACHE["ids"] = ids
-        return list(clean)
-    except Exception:
+    status, payload = wb_json_request("GET", "/v1/models", timeout=4.0)
+    if status != 200 or not isinstance(payload, dict):
         with _MODELS_LOCK:
             return list(_MODELS_CACHE["data"])
-    finally:
-        if conn is not None:
-            try:
-                conn.close()
-            except Exception:
-                pass
+
+    items = payload.get("data") or []
+    clean = []
+    ids = set()
+    for item in items:
+        if not isinstance(item, dict) or not item.get("id"):
+            continue
+        mid = str(item["id"])
+        entry = dict(item)
+        entry.setdefault("object", "model")
+        entry.setdefault("owned_by", "wb2api")
+        entry["hub_backend"] = "wb2api"
+        clean.append(entry)
+        ids.add(mid)
+    with _MODELS_LOCK:
+        _MODELS_CACHE["at"] = time.time()
+        _MODELS_CACHE["data"] = clean
+        _MODELS_CACHE["ids"] = ids
+    return list(clean)
 
 
 def merge_models_list(qoder_models: list) -> list:
@@ -178,12 +174,266 @@ def is_wb_model(model_id: str) -> bool:
     with _MODELS_LOCK:
         if m in _MODELS_CACHE["ids"]:
             return True
-    # Cold-cache fallback: refresh once if cache is empty
     if _MODELS_CACHE["at"] == 0.0:
         fetch_wb_models(force=True)
         with _MODELS_LOCK:
             return m in _MODELS_CACHE["ids"]
     return False
+
+
+def _read_gemini_config() -> dict:
+    try:
+        with open(WB_GEMINI_PATH, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+            if isinstance(data, dict):
+                return data
+    except Exception:
+        pass
+    return {"enabled": False, "groups": [{"id": "gemini", "name": "Gemini", "keys": [], "proxy_url": ""}]}
+
+
+def _write_gemini_config(payload: dict) -> dict:
+    enabled = bool(payload.get("enabled", True))
+    raw_keys = payload.get("keys")
+    if isinstance(raw_keys, str):
+        keys = [k.strip() for k in raw_keys.replace(",", "\n").splitlines() if k.strip()]
+    elif isinstance(raw_keys, list):
+        keys = [str(k).strip() for k in raw_keys if str(k).strip()]
+    else:
+        keys = []
+    proxy_url = str(payload.get("proxy_url") or "").strip()
+    group = {"id": "gemini", "name": "Gemini", "keys": keys}
+    if proxy_url:
+        group["proxy_url"] = proxy_url
+    cfg = {"enabled": enabled and bool(keys), "groups": [group]}
+    os.makedirs(os.path.dirname(WB_GEMINI_PATH), exist_ok=True)
+    tmp = WB_GEMINI_PATH + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as fh:
+        json.dump(cfg, fh, indent=2, ensure_ascii=False)
+    os.replace(tmp, WB_GEMINI_PATH)
+    return cfg
+
+
+def invalidate_models_cache():
+    with _MODELS_LOCK:
+        _MODELS_CACHE["at"] = 0.0
+
+
+def restart_wb_engine(timeout: float = 8.0) -> bool:
+    """Trigger clean SIGTERM restart of embedded wb2api via hub_launcher supervisor."""
+    invalidate_models_cache()
+    pid = None
+    try:
+        with open(WB_PID_FILE, "r", encoding="utf-8") as pf:
+            pid = int(pf.read().strip())
+    except Exception:
+        return False
+    if not pid or pid <= 1:
+        return False
+    try:
+        os.kill(pid, signal.SIGTERM)
+    except Exception:
+        return False
+    time.sleep(0.6)
+    deadline = time.time() + timeout
+    while time.time() < deadline:
+        st, _ = wb_json_request("GET", "/healthz", timeout=1.5)
+        if st == 200:
+            invalidate_models_cache()
+            return True
+        time.sleep(0.35)
+    return False
+
+
+def _trae_accounts_file() -> str:
+    return os.path.join(WB_TRAE_DATA_DIR, "data", "checkin_accounts.json")
+
+
+def _import_trae_token(raw_input: str):
+    """Complete Trae login on remote NAS by relaying callback URL or token to 127.0.0.1:17388."""
+    text = (raw_input or "").strip()
+    if not text:
+        return 400, {"ok": False, "error": "请粘贴回调地址（http://127.0.0.1:17388/authorize?...）或 refreshToken / JWT"}
+
+    # Ensure wb2api callback server is listening on 127.0.0.1:17388
+    wb_json_request("POST", "/panel/api/trae/login/start", {}, timeout=6.0)
+
+    if text.startswith("http://") or text.startswith("https://"):
+        parsed = urlparse(text)
+        query_str = parsed.query
+        if not query_str:
+            return 400, {"ok": False, "error": "URL 中没有查询参数（需包含 refreshToken 或 accessToken）"}
+    elif "=" in text and ("refreshToken" in text or "accessToken" in text or "refresh_token" in text or "access_token" in text):
+        query_str = text.lstrip("?")
+    elif text.startswith("Cloud-IDE-JWT ") or text.count(".") == 2:
+        query_str = urlencode({"accessToken": text})
+    else:
+        query_str = urlencode({"refreshToken": text})
+
+    conn = None
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", 17388, timeout=20.0)
+        conn.request("GET", "/authorize?" + query_str)
+        resp = conn.getresponse()
+        body = resp.read().decode("utf-8", errors="replace")
+    except Exception as exc:
+        return 502, {"ok": False, "error": f"本地回调服务 127.0.0.1:17388 连接失败: {exc}"}
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+    st, poll = wb_json_request("GET", "/panel/api/trae/login/poll", timeout=8.0)
+    if st == 200 and isinstance(poll, dict) and poll.get("done"):
+        if poll.get("ok"):
+            invalidate_models_cache()
+            return 200, {"ok": True, "message": poll.get("message") or "Trae 账号导入成功"}
+        return 400, {"ok": False, "error": poll.get("message") or "Trae 凭证校验失败"}
+    if "登录失败" in body:
+        return 400, {"ok": False, "error": body.strip()}
+    invalidate_models_cache()
+    return 200, {"ok": True, "message": "已提交 Trae 回调，请点击刷新查看账号状态"}
+
+
+def _remove_trae_account(user_id: str):
+    uid = (user_id or "").strip()
+    if not uid:
+        return 400, {"ok": False, "error": "missing user_id"}
+    fp = _trae_accounts_file()
+    if not os.path.exists(fp):
+        return 404, {"ok": False, "error": "Trae 账号文件不存在"}
+    try:
+        with open(fp, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        accts = data.get("accounts") if isinstance(data, dict) else None
+        if not isinstance(accts, list):
+            return 404, {"ok": False, "error": "账号列表为空"}
+        new_accts = [a for a in accts if str(a.get("user_id") or "") != uid]
+        if len(new_accts) == len(accts):
+            return 404, {"ok": False, "error": f"未找到 Trae 账号 {uid}"}
+        data["accounts"] = new_accts
+        tmp = fp + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as fh:
+            json.dump(data, fh, indent=2, ensure_ascii=False)
+        os.replace(tmp, fp)
+        invalidate_models_cache()
+        return 200, {"ok": True, "removed": uid}
+    except Exception as exc:
+        return 500, {"ok": False, "error": f"移除失败: {exc}"}
+
+
+def _send_json(handler, status: int, obj: dict):
+    out = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+    handler.send_response(status)
+    handler.send_header("Content-Type", "application/json; charset=utf-8")
+    handler.send_header("Cache-Control", "no-store")
+    handler.send_header("Content-Length", str(len(out)))
+    handler.end_headers()
+    handler.wfile.write(out)
+
+
+def handle_hub_api(handler, method: str, full_path: str, raw_body: bytes = b""):
+    """Unified /hub/* REST endpoints consumed natively by dashboard.html."""
+    parsed = urlparse(full_path)
+    path = parsed.path
+
+    # 1. Unified summary across all wb2api-backed platforms
+    if path == "/hub/platforms/summary" and method == "GET":
+        if not WB_ENABLED:
+            return _send_json(handler, 200, {"enabled": False, "platforms": {}})
+
+        endpoints = {
+            "workbuddy": "/panel/api/overview",
+            "minimax": "/panel/api/ide/minimax/accounts",
+            "trae": "/panel/api/trae/accounts",
+            "doubao": "/panel/api/ide/doubao/accounts",
+            "codearts": "/panel/api/ide/codearts/accounts",
+        }
+        results = {}
+        with ThreadPoolExecutor(max_workers=5) as ex:
+            futs = {name: ex.submit(wb_json_request, "GET", ep, None, 8.0)
+                    for name, ep in endpoints.items()}
+            for name, fut in futs.items():
+                st, data = fut.result()
+                results[name] = {"status": st, "data": data}
+        results["gemini"] = {"status": 200, "data": _read_gemini_config()}
+        wb_models = fetch_wb_models()
+        return _send_json(handler, 200, {
+            "enabled": True,
+            "wb_models_count": len(wb_models),
+            "platforms": results,
+        })
+
+    # 2. One-click check-in across all wb2api platforms
+    if path == "/hub/platforms/checkin_all" and method == "POST":
+        if not WB_ENABLED:
+            return _send_json(handler, 503, {"ok": False, "error": "wb2api disabled"})
+        targets = {
+            "workbuddy": ("/panel/api/checkin_all", {}),
+            "minimax": ("/panel/api/ide/minimax/checkin", {}),
+            "trae": ("/panel/api/trae/checkin", {}),
+            "doubao": ("/panel/api/ide/doubao/checkin", {}),
+            "codearts": ("/panel/api/ide/codearts/checkin", {}),
+        }
+        report = {}
+        with ThreadPoolExecutor(max_workers=5) as ex:
+            futs = {name: ex.submit(wb_json_request, "POST", ep, payload, 25.0)
+                    for name, (ep, payload) in targets.items()}
+            for name, fut in futs.items():
+                st, data = fut.result()
+                report[name] = {"status": st, "data": data}
+        return _send_json(handler, 200, {"ok": True, "results": report})
+
+    # 3. Gemini API Key management (auto hot-reload embedded wb2api)
+    if path == "/hub/gemini/keys":
+        if method == "GET":
+            return _send_json(handler, 200, _read_gemini_config())
+        if method == "POST":
+            try:
+                payload = json.loads(raw_body.decode("utf-8")) if raw_body else {}
+            except Exception as exc:
+                return _send_json(handler, 400, {"error": f"invalid json: {exc}"})
+            cfg = _write_gemini_config(payload)
+            reloaded = restart_wb_engine()
+            models = fetch_wb_models(force=True) if reloaded else []
+            gem_count = sum(1 for m in models if str(m.get("id", "")).lower().startswith("gemini:"))
+            return _send_json(handler, 200, {
+                "ok": True,
+                "reloaded": reloaded,
+                "gemini_models_count": gem_count,
+                "config": cfg,
+            })
+
+    # 3b. Trae remote callback/token import & account removal
+    if path == "/hub/trae/import" and method == "POST":
+        try:
+            payload = json.loads(raw_body.decode("utf-8")) if raw_body else {}
+        except Exception as exc:
+            return _send_json(handler, 400, {"ok": False, "error": f"invalid json: {exc}"})
+        st, data = _import_trae_token(str(payload.get("input") or payload.get("url") or payload.get("token") or ""))
+        return _send_json(handler, st, data)
+
+    if path == "/hub/trae/remove" and method == "POST":
+        try:
+            payload = json.loads(raw_body.decode("utf-8")) if raw_body else {}
+        except Exception as exc:
+            return _send_json(handler, 400, {"ok": False, "error": f"invalid json: {exc}"})
+        st, data = _remove_trae_account(str(payload.get("user_id") or payload.get("id") or ""))
+        return _send_json(handler, st, data)
+
+    # 4. Direct passthrough /hub/wb/<subpath> -> wb2api /panel/api/<subpath>
+    if path.startswith("/hub/wb/"):
+        sub = path[len("/hub/wb/"):]
+        target = "/panel/api/" + sub
+        if parsed.query:
+            target += "?" + parsed.query
+        if method != "GET" or "login/poll" in sub:
+            invalidate_models_cache()
+        return proxy_http(handler, method, target, body_bytes=(raw_body if method in ("POST", "PUT", "PATCH") else None))
+
+    return _send_json(handler, 404, {"error": f"unknown hub route: {path}"})
 
 
 def _hop_by_hop(name: str) -> bool:
@@ -201,22 +451,15 @@ def _hop_by_hop(name: str) -> bool:
     }
 
 
-def proxy_http(handler, method: str, target_path: str, body_bytes: bytes = None,
-               inject_panel_banner: bool = False):
+def proxy_http(handler, method: str, target_path: str, body_bytes: bytes = None):
     """Stream-capable reverse proxy from qoder-proxy RequestHandler to embedded wb2api."""
     if not WB_ENABLED:
-        handler.send_response(503)
-        handler.send_header("Content-Type", "application/json; charset=utf-8")
-        msg = json.dumps({"error": {"message": "wb2api backend is disabled"}}).encode("utf-8")
-        handler.send_header("Content-Length", str(len(msg)))
-        handler.end_headers()
-        handler.wfile.write(msg)
-        return
+        return _send_json(handler, 503, {"error": {"message": "wb2api backend is disabled"}})
 
     fwd_headers = {}
     for k, v in handler.headers.items():
         lk = k.lower()
-        if _hop_by_hop(lk) or lk in ("authorization", "x-api-key", "accept-encoding"):
+        if _hop_by_hop(lk) or lk in ("authorization", "x-api-key", "x-panel-token", "cookie", "accept-encoding"):
             continue
         fwd_headers[k] = v
     fwd_headers["Accept-Encoding"] = "identity"
@@ -253,10 +496,6 @@ def proxy_http(handler, method: str, target_path: str, body_bytes: bytes = None,
             return
 
         data = resp.read()
-        if inject_panel_banner and resp.status == 200 and "text/html" in ctype.lower():
-            if b"</body>" in data:
-                data = data.replace(b"</body>", _QODER_BANNER_INJECT, 1)
-
         handler.send_response(resp.status)
         for k, v in resp.getheaders():
             if _hop_by_hop(k):
@@ -267,17 +506,12 @@ def proxy_http(handler, method: str, target_path: str, body_bytes: bytes = None,
         if method != "HEAD":
             handler.wfile.write(data)
     except Exception as exc:
-        err = json.dumps({
+        return _send_json(handler, 502, {
             "error": {
                 "message": f"wb2api backend unreachable: {exc}",
                 "type": "upstream_error",
             }
-        }).encode("utf-8")
-        handler.send_response(502)
-        handler.send_header("Content-Type", "application/json; charset=utf-8")
-        handler.send_header("Content-Length", str(len(err)))
-        handler.end_headers()
-        handler.wfile.write(err)
+        })
     finally:
         if conn is not None:
             try:
@@ -457,15 +691,8 @@ def proxy_anthropic_to_wb(handler, payload: dict):
                     "output_tokens": int(usage.get("completion_tokens") or 0),
                 },
             }
-            out = json.dumps(anth_resp, ensure_ascii=False).encode("utf-8")
-            handler.send_response(200)
-            handler.send_header("Content-Type", "application/json; charset=utf-8")
-            handler.send_header("Content-Length", str(len(out)))
-            handler.end_headers()
-            handler.wfile.write(out)
-            return
+            return _send_json(handler, 200, anth_resp)
 
-        # Streaming SSE conversion: OpenAI chunks -> Anthropic SSE events
         handler.send_response(200)
         handler.send_header("Content-Type", "text/event-stream; charset=utf-8")
         handler.send_header("Cache-Control", "no-cache")
@@ -542,15 +769,10 @@ def proxy_anthropic_to_wb(handler, payload: dict):
         })
         _write_sse_event(handler.wfile, "message_stop", {"type": "message_stop"})
     except Exception as exc:
-        err = json.dumps({
+        return _send_json(handler, 502, {
             "type": "error",
             "error": {"type": "api_error", "message": f"wb2api anthropic bridge error: {exc}"},
-        }).encode("utf-8")
-        handler.send_response(502)
-        handler.send_header("Content-Type", "application/json; charset=utf-8")
-        handler.send_header("Content-Length", str(len(err)))
-        handler.end_headers()
-        handler.wfile.write(err)
+        })
     finally:
         if conn is not None:
             try:
