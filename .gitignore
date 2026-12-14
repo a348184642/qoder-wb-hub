@@ -8,8 +8,11 @@ accounts/*
 .venv/
 
 # 运行时数据：请求流水与指标快照
-usage/
-logs/
+# 必须用 / 锚定到仓库根：否则会连带排除 Go 源码包 wb2api/internal/usage/，
+# 导致 GitHub Actions 里 go build 报 "no required module provides package
+# .../internal/usage" 而构建失败（该包被 internal/panel/panel.go 引用）。
+/usage/
+/logs/
 
 # 运行时进程状态：pid 文件是本地瞬时状态，绝不能随仓库分发
 # （陈旧 PID 会被 Windows 复用给无关进程，导致启动脚本误判"已在运行"）
