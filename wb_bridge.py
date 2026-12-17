@@ -324,6 +324,73 @@ def _remove_trae_account(user_id: str):
         return 500, {"ok": False, "error": f"移除失败: {exc}"}
 
 
+
+def run_multiplatform_checkin(timeout: float = 45.0) -> dict:
+    """Trigger check-in across WorkBuddy, MiniMax, Trae, Doubao, and CodeArts in parallel."""
+    if not WB_ENABLED:
+        return {}
+    targets = {
+        "workbuddy": ("/panel/api/checkin_all", {}),
+        "minimax": ("/panel/api/ide/minimax/checkin", {}),
+        "trae": ("/panel/api/trae/checkin", {}),
+        "doubao": ("/panel/api/ide/doubao/checkin", {}),
+        "codearts": ("/panel/api/ide/codearts/checkin", {}),
+    }
+    report = {}
+    with ThreadPoolExecutor(max_workers=5) as ex:
+        futs = {name: ex.submit(wb_json_request, "POST", ep, payload, timeout)
+                for name, (ep, payload) in targets.items()}
+        for name, fut in futs.items():
+            st, data = fut.result()
+            report[name] = {"status": st, "data": data}
+    return report
+
+
+def run_multiplatform_keepalive(force: bool = False, timeout: float = 35.0) -> dict:
+    """Trigger token keep-alive / renewal across WorkBuddy, MiniMax, Trae, and CodeArts."""
+    if not WB_ENABLED:
+        return {}
+    targets = {
+        "workbuddy": ("/panel/api/keepalive_all", {}),
+        "minimax": ("/panel/api/ide/minimax/renew", {"force": bool(force)}),
+        "trae": ("/panel/api/trae/refresh", {"force": bool(force)}),
+        "codearts": ("/panel/api/ide/codearts/keepalive", {}),
+    }
+    report = {}
+    with ThreadPoolExecutor(max_workers=4) as ex:
+        futs = {name: ex.submit(wb_json_request, "POST", ep, payload, timeout)
+                for name, (ep, payload) in targets.items()}
+        for name, fut in futs.items():
+            st, data = fut.result()
+            report[name] = {"status": st, "data": data}
+    invalidate_models_cache()
+    return report
+
+
+def summarize_multiplatform_results(report: dict) -> str:
+    """Format a compact one-line summary for scheduler logs."""
+    if not isinstance(report, dict) or not report:
+        return "无多平台任务"
+    parts = []
+    for name, item in report.items():
+        st = item.get("status") if isinstance(item, dict) else None
+        data = item.get("data") if isinstance(item, dict) else {}
+        if not isinstance(data, dict):
+            data = {}
+        if st != 200:
+            err = data.get("error") or data.get("message") or f"HTTP {st}"
+            parts.append(f"{name}:失败({err})")
+            continue
+        msg = data.get("msg") or data.get("message")
+        if msg:
+            parts.append(f"{name}:{msg}")
+        elif isinstance(data.get("results"), list):
+            parts.append(f"{name}:处理{len(data['results'])}个")
+        else:
+            parts.append(f"{name}:OK")
+    return " | ".join(parts)
+
+
 def _send_json(handler, status: int, obj: dict):
     out = json.dumps(obj, ensure_ascii=False).encode("utf-8")
     handler.send_response(status)
@@ -370,21 +437,19 @@ def handle_hub_api(handler, method: str, full_path: str, raw_body: bytes = b""):
     if path == "/hub/platforms/checkin_all" and method == "POST":
         if not WB_ENABLED:
             return _send_json(handler, 503, {"ok": False, "error": "wb2api disabled"})
-        targets = {
-            "workbuddy": ("/panel/api/checkin_all", {}),
-            "minimax": ("/panel/api/ide/minimax/checkin", {}),
-            "trae": ("/panel/api/trae/checkin", {}),
-            "doubao": ("/panel/api/ide/doubao/checkin", {}),
-            "codearts": ("/panel/api/ide/codearts/checkin", {}),
-        }
-        report = {}
-        with ThreadPoolExecutor(max_workers=5) as ex:
-            futs = {name: ex.submit(wb_json_request, "POST", ep, payload, 25.0)
-                    for name, (ep, payload) in targets.items()}
-            for name, fut in futs.items():
-                st, data = fut.result()
-                report[name] = {"status": st, "data": data}
-        return _send_json(handler, 200, {"ok": True, "results": report})
+        report = run_multiplatform_checkin(timeout=45.0)
+        return _send_json(handler, 200, {"ok": True, "results": report, "summary": summarize_multiplatform_results(report)})
+
+    # 2b. One-click token keep-alive / renew across all wb2api platforms
+    if path == "/hub/platforms/keepalive_all" and method == "POST":
+        if not WB_ENABLED:
+            return _send_json(handler, 503, {"ok": False, "error": "wb2api disabled"})
+        try:
+            payload = json.loads(raw_body.decode("utf-8")) if raw_body else {}
+        except Exception:
+            payload = {}
+        report = run_multiplatform_keepalive(force=bool(payload.get("force", True)), timeout=35.0)
+        return _send_json(handler, 200, {"ok": True, "results": report, "summary": summarize_multiplatform_results(report)})
 
     # 3. Gemini API Key management (auto hot-reload embedded wb2api)
     if path == "/hub/gemini/keys":

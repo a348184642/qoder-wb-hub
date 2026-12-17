@@ -68,6 +68,9 @@ def ensure_wb_config() -> str:
     if "enabled" not in trae_cfg:
         trae_cfg["enabled"] = True
         changed = True
+    if not trae_cfg.get("auto_hours"):
+        trae_cfg["auto_hours"] = [9, 21]
+        changed = True
     if not isinstance(trae_cfg.get("chat"), dict):
         trae_cfg["chat"] = {"enabled": True}
         changed = True
@@ -89,7 +92,7 @@ def ensure_wb_config() -> str:
             "blackcat_hours": [23],
             "checkin_enabled": True,
             "growth_enabled": True,
-            "ide_checkin_enabled": False,
+            "ide_checkin_enabled": True,
             "travel_enabled": True,
             "activity_enabled": True,
             "keepalive_enabled": True,
@@ -100,6 +103,21 @@ def ensure_wb_config() -> str:
         }
         cfg["schedule"] = sched
         changed = True
+    else:
+        # Upgrade legacy config.json created by older hub_launcher versions
+        if sched.get("ide_checkin_enabled") is False:
+            sched["ide_checkin_enabled"] = True
+            changed = True
+        if not sched.get("ide_checkin_hours"):
+            sched["ide_checkin_hours"] = [9, 21]
+            changed = True
+        if "checkin_enabled" not in sched:
+            sched["checkin_enabled"] = True
+            changed = True
+        if "keepalive_enabled" not in sched:
+            sched["keepalive_enabled"] = True
+            changed = True
+        cfg["schedule"] = sched
 
     if changed or not os.path.exists(WB_CONFIG_PATH):
         tmp_path = WB_CONFIG_PATH + ".tmp"

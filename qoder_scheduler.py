@@ -428,8 +428,16 @@ class Scheduler(object):
         self.last_run_time = time.strftime("%Y-%m-%d %H:%M:%S")
         self.last_cycle_date = time.strftime("%Y-%m-%d")
         self.log("开始执行任务 (%s)..." % trigger_reason)
-        if not self.pool or not self.pool.accounts:
+        has_qoder = bool(self.pool and self.pool.accounts)
+        try:
+            import wb_bridge as _wb_bridge
+            wb_on = bool(getattr(_wb_bridge, "WB_ENABLED", False))
+        except Exception:
+            _wb_bridge = None
+            wb_on = False
+        if not has_qoder and not wb_on:
             self.log("暂无可用的活跃账号，跳过本次巡检")
+            self._calc_next_fire()
             self._save_state()
             return
 
@@ -447,14 +455,22 @@ class Scheduler(object):
         allow_complement = self._allow_complement_checkin(cycle_kind)
 
         # 1. Token 保活：整点 22:00 全量刷新；其余巡检只刷新临近过期的
-        force = keepalive_due
-        ka = run_keepalive(self.pool, force=force)
-        self.log("Token 保活：刷新 %d 个，失败 %d 个%s"
-                 % (ka["refreshed"], ka["failed"],
-                    "（22:00 集中保活）" if force else "（临近过期）"))
-        for line in ka["logs"]:
-            if line.startswith("!"):
-                self.log(line)
+        force = keepalive_due or (cycle_kind == CYCLE_MANUAL)
+        ka = {"refreshed": 0, "failed": 0, "logs": [], "failed_uids": []}
+        if has_qoder:
+            ka = run_keepalive(self.pool, force=force)
+            self.log("Qoder Token 保活：刷新 %d 个，失败 %d 个%s"
+                     % (ka["refreshed"], ka["failed"],
+                        "（集中保活）" if force else "（临近过期）"))
+            for line in ka["logs"]:
+                if line.startswith("!"):
+                    self.log(line)
+        if wb_on and _wb_bridge is not None:
+            try:
+                wb_ka = _wb_bridge.run_multiplatform_keepalive(force=force)
+                self.log("多平台 Token 保活：%s" % _wb_bridge.summarize_multiplatform_results(wb_ka))
+            except Exception as exc:
+                self.log("多平台 Token 保活异常: %s" % exc)
 
         # #25 a：本轮失效凭证的账号**整体排除**在后续步骤之外。
         # 理由：跳过只是"不再打上游"，但一轮里若已用失效 token 拿到过退化响应，
@@ -497,6 +513,14 @@ class Scheduler(object):
         elif checkin_due:
             self.log("没有符合本轮签到条件的账号")
 
+        # 2b. 多平台统一自动签到（WorkBuddy / MiniMax / Trae / 豆包 / 华为云）
+        if wb_on and _wb_bridge is not None and (checkin_due or allow_complement or cycle_kind == CYCLE_MANUAL):
+            try:
+                wb_ck = _wb_bridge.run_multiplatform_checkin()
+                self.log("多平台自动签到：%s" % _wb_bridge.summarize_multiplatform_results(wb_ck))
+            except Exception as exc:
+                self.log("多平台自动签到异常: %s" % exc)
+
         # 3. 刷新额度快照（看板积分卡片依赖）
         for acc in targets:
             try:
@@ -505,8 +529,10 @@ class Scheduler(object):
                 pass
             time.sleep(0.5)
 
-        self.log("巡检完成：Token 保活 %d 个，已检查签到 %d 个账号，本次新增积分 +%d"
-                 % (ka["refreshed"], checkin_count, earned))
+        self.log("巡检完成：Qoder 保活 %d 个，Qoder 签到 %d 个（+%d 积分）%s"
+                 % (ka["refreshed"], checkin_count, earned,
+                    " · 已同步执行多平台保活/签到" if wb_on else ""))
+        self._calc_next_fire()
         self._save_state()
 
     def status(self):

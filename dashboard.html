@@ -4457,6 +4457,7 @@ input[type=text]:focus,input[type=search]:focus,input[type=password]:focus,input
       </div>
       <div class="hub-actions">
         <button class="hub-btn" onclick="hubLoadPlatforms()">刷新全部状态</button>
+        <button class="hub-btn" onclick="hubKeepaliveAll()">一键全平台保活</button>
         <button class="hub-btn primary" onclick="hubCheckinAll()">一键全平台签到</button>
       </div>
     </div>
@@ -10616,6 +10617,17 @@ function renderStats(d){
       setStatus('已同步全部多平台状态 · 当前扩展模型数：' + (res.wb_models_count || 0) + '（已自动并入「模型」页与 /v1/models）');
     } catch (e) {
       setStatus('加载失败：' + e.message);
+    }
+  };
+
+  window.hubKeepaliveAll = async function(){
+    setStatus('正在执行全平台 Token 保活/续期（WorkBuddy / MiniMax / Trae / 华为云）…');
+    try {
+      const res = await hubApi('/hub/platforms/keepalive_all', { method: 'POST', body: JSON.stringify({ force: true }) });
+      setStatus('全平台保活完成 → ' + (res.summary || 'OK'));
+      hubLoadPlatforms();
+    } catch (e) {
+      setStatus('全平台保活失败：' + e.message);
     }
   };
 
